@@ -1,0 +1,86 @@
+name: KDP Book Producer
+
+# 09:00 IST Sunday
+on:
+  schedule:
+    - cron: "30 3 * * 0"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: producer
+  cancel-in-progress: false
+
+env:
+  # sd-turbo is the practical choice on CPU-only GitHub runners:
+  # ~2GB download and 1-4 inference steps per image. On a GPU machine set
+  # SD_MODEL_ID back to stabilityai/stable-diffusion-xl-base-1.0 (30 steps).
+  SD_MODEL_ID: ${{ vars.SD_MODEL_ID || 'stabilityai/sd-turbo' }}
+  SD_STEPS: ${{ vars.SD_STEPS || '4' }}
+  SD_GUIDANCE: ${{ vars.SD_GUIDANCE || '0.0' }}
+
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pipeline (core + CPU-only image stack)
+        run: |
+          pip install -r requirements-min.txt
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install diffusers transformers accelerate safetensors Pillow
+
+      - name: Set up Ollama with the local model
+        env:
+          OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          nohup ollama serve > /tmp/ollama.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:11434/api/tags >/dev/null && break || sleep 5; done
+          curl -sf http://localhost:11434/api/tags >/dev/null || { cat /tmp/ollama.log; exit 1; }
+          ollama pull "$OLLAMA_MODEL"
+
+      - name: Illustrate, typeset and package the winning story
+        env:
+          OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
+          BOOK_AUTHOR: ${{ vars.BOOK_AUTHOR || 'Rajendran Subramaniam' }}
+          STORY_KEY: ${{ secrets.STORY_KEY }}
+        run: |
+          if [ -z "$STORY_KEY" ]; then
+            echo "ERROR: STORY_KEY secret is missing; the producer cannot read the"
+            echo "encrypted story archive. Add the STORY_KEY Actions secret."
+            exit 1
+          fi
+          python run_agent.py produce
+
+      - name: Upload the book package as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kdp-book-${{ github.run_number }}
+          path: data/books/book-*/
+          retention-days: 90
+
+      - name: Commit the book record to the archive
+        run: |
+          git config user.name "story-pipeline-bot"
+          git config user.email "actions@users.noreply.github.com"
+          # Records only: EPUB/cover/image binaries stay artifact-only so the
+          # public repo never hosts freely readable book content (KDP rule).
+          git add data/books/*/*.md
+          if git diff --cached --quiet; then
+            echo "No book to commit"
+          else
+            git commit -m "book: week $(date -u +%V) KDP package"
+            git push
+          fi
+
+      - name: Show compliance results
+        run: cat data/books/book-*/COMPLIANCE.md || true
