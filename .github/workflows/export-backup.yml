@@ -1,0 +1,55 @@
+name: Export Story Backup
+
+# Manual only: decrypts the whole story archive to plaintext markdown and
+# hands it back as a SEALED artifact (AES-256, STORY_KEY passphrase) so you
+# can read or back up your stories on your PC without exposing plaintext
+# anywhere public.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: export
+  cancel-in-progress: false
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pipeline (core only)
+        run: pip install -r requirements-min.txt
+
+      - name: Decrypt the story archive to plaintext
+        env:
+          STORY_KEY: ${{ secrets.STORY_KEY }}
+        run: |
+          if [ -z "$STORY_KEY" ]; then
+            echo "ERROR: STORY_KEY secret is missing; the archive cannot be"
+            echo "decrypted. Add the STORY_KEY Actions secret."
+            exit 1
+          fi
+          python run_agent.py export
+
+      - name: Seal the backup (AES-256, STORY_KEY passphrase)
+        env:
+          STORY_KEY: ${{ secrets.STORY_KEY }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full >/dev/null
+          7z a -p"$STORY_KEY" -mhe=on -bd story-backup-sealed.7z story-backup-*
+          echo "sealed: story-backup-sealed.7z"
+
+      - name: Upload the sealed backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: story-backup-${{ github.run_number }}
+          path: story-backup-sealed.7z
+          retention-days: 90
