@@ -1,0 +1,15 @@
+# Kids Story Publishing Pipeline - crontab (server local time)
+# Run `crontab -e` and paste. Adjust the path to where you installed the project.
+PIPELINE_DIR=/opt/kids-story-pipeline
+
+# Mon-Fri 9:00 - research trends and write one story
+0 9 * * 1-5  cd $PIPELINE_DIR && venv/bin/python run_agent.py write  >> data/logs/cron.log 2>&1
+
+# Saturday 9:00 - score the week's stories and pick the winner
+0 9 * * 6    cd $PIPELINE_DIR && venv/bin/python run_agent.py judge   >> data/logs/cron.log 2>&1
+
+# Sunday 9:00 - illustrate, typeset and package the winner for KDP
+0 9 * * 0    cd $PIPELINE_DIR && venv/bin/python run_agent.py produce >> data/logs/cron.log 2>&1
+
+# One-liner alternative: a single daily line that auto-picks the right agent
+# 0 9 * * *  cd $PIPELINE_DIR && venv/bin/python run_agent.py auto   >> data/logs/cron.log 2>&1

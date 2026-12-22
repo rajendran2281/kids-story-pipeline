@@ -1,0 +1,15 @@
+# Core (always needed)
+requests>=2.31
+PyYAML>=6.0
+
+# Free web search fallback (no API key needed); Tavily/Serper use plain requests
+ddgs>=9.0
+
+# Illustrations - free & open source Stable Diffusion (GPU strongly recommended)
+# CPU-only works but takes several minutes per image.
+torch>=2.1
+diffusers>=0.30
+transformers>=4.40
+accelerate>=0.30
+safetensors>=0.4
+Pillow>=10.0

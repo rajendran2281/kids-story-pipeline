@@ -1,0 +1,40 @@
+# Kids Story Publishing Pipeline configuration
+# API keys go in .env (never in this file)
+
+ollama:
+  host: http://localhost:11434
+  model: llama3.1:8b          # or qwen2.5:14b, mistral-nemo, gemma2:9b...
+  temperature: 0.8
+  max_tokens: 4096
+  timeout: 600
+
+search:
+  provider: auto              # auto | tavily | serper | duckduckgo
+  # TAVILY_API_KEY / SERPER_API_KEY in .env; duckduckgo needs no key
+
+images:
+  enabled: true               # false = placeholder art (offline testing)
+  model_id: stabilityai/stable-diffusion-xl-base-1.0
+  device: auto                 # auto | cuda | cpu
+  steps: 30
+  guidance: 7.5
+  negative_prompt: "text, watermark, logo, signature, blurry, deformed hands, extra fingers, dark, scary, grotesque, photorealistic"
+
+story:
+  audience: children aged 9-12 (middle grade)
+  language: English
+  min_words: 2000
+  chapters: 6
+  chapter_target_words: 420
+  author: Rajendran Subramaniam
+
+paths:
+  stories: stories
+  winners: winners
+  books: books
+  logs: logs
+
+quality:
+  story_gate: 75      # daily story must reach this rubric score /100 or Agent Q revises it
+  winner_gate: 72     # a story must reach this score to be eligible for publication
+  max_revisions: 2    # how many editor revision passes per story
