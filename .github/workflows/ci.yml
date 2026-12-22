@@ -1,0 +1,24 @@
+name: CI
+
+# Fast offline checks on every push/PR: module compile + self-test +
+# full simulated weekly cycle (no model, no network, no GPU).
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install core dependencies
+        run: pip install -r requirements-min.txt
+      - name: Built-in self-test (storage, EPUB builder)
+        run: python run_agent.py test
+      - name: Offline end-to-end weekly cycle (mocked model)
+        run: python tests/test_offline.py
