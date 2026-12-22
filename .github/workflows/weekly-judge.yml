@@ -1,0 +1,65 @@
+name: Weekly Story Judge
+
+# 09:00 IST Saturday
+on:
+  schedule:
+    - cron: "30 3 * * 6"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: judge
+  cancel-in-progress: false
+
+jobs:
+  judge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pipeline (core only)
+        run: pip install -r requirements-min.txt
+
+      - name: Set up Ollama with the local model
+        env:
+          OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          nohup ollama serve > /tmp/ollama.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:11434/api/tags >/dev/null && break || sleep 5; done
+          curl -sf http://localhost:11434/api/tags >/dev/null || { cat /tmp/ollama.log; exit 1; }
+          ollama pull "$OLLAMA_MODEL"
+
+      - name: Score the week and pick the winner
+        env:
+          OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
+          STORY_KEY: ${{ secrets.STORY_KEY }}
+        run: |
+          if [ -z "$STORY_KEY" ]; then
+            echo "ERROR: STORY_KEY secret is missing; the judge cannot read the"
+            echo "encrypted story archive. Add the STORY_KEY Actions secret."
+            exit 1
+          fi
+          python run_agent.py judge
+
+      - name: Commit the weekly winner record
+        run: |
+          git config user.name "story-pipeline-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/winners/
+          if git diff --cached --quiet; then
+            echo "No winner record to commit"
+          else
+            git commit -m "judge: week $(date -u +%V) winner"
+            git push
+          fi
+
+      - name: Show the ranking
+        run: cat data/winners/winner-*.md || true
