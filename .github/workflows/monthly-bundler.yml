@@ -1,0 +1,69 @@
+name: Monthly Story Bundler
+
+# 1st of every month, 09:00 IST (30 3 UTC): assemble last month's winners
+# into ONE anthology EPUB - the highest-margin product ($4.99-$6.99, 70%).
+# No LLM needed: bundling is deterministic.
+on:
+  schedule:
+    - cron: "30 3 1 * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bundler
+  cancel-in-progress: false
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pipeline (core only; cover uses sd-turbo)
+        run: |
+          pip install -r requirements-min.txt
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install diffusers transformers accelerate safetensors Pillow
+
+      - name: Bundle last month's winners into one anthology
+        env:
+          SD_MODEL_ID: ${{ vars.SD_MODEL_ID || 'stabilityai/sd-turbo' }}
+          SD_STEPS: ${{ vars.SD_STEPS || '4' }}
+          SD_GUIDANCE: ${{ vars.SD_GUIDANCE || '0.0' }}
+          BOOK_AUTHOR: ${{ vars.BOOK_AUTHOR || 'Rajendran Subramaniam' }}
+          STORY_KEY: ${{ secrets.STORY_KEY }}
+        run: |
+          if [ -z "$STORY_KEY" ]; then
+            echo "ERROR: STORY_KEY secret is missing; the bundler cannot read the"
+            echo "encrypted story archive. Add the STORY_KEY Actions secret."
+            exit 1
+          fi
+          python run_agent.py bundle
+
+      - name: Upload the anthology as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kdp-bundle-${{ github.run_number }}
+          path: data/books/bundle-*/
+          retention-days: 90
+
+      - name: Commit the bundle to the archive
+        run: |
+          git config user.name "story-pipeline-bot"
+          git config user.email "actions@users.noreply.github.com"
+          # Records only: anthology EPUB stays artifact-only (KDP rule:
+          # no freely readable book content in the public repo).
+          git add data/books/*/*.md
+          if git diff --cached --quiet; then
+            echo "No bundle to commit"
+          else
+            git commit -m "bundle: monthly anthology"
+            git push
+          fi
