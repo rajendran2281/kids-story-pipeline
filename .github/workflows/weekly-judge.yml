@@ -1,9 +1,12 @@
 name: Weekly Story Judge
 
-# 09:00 IST Saturday
+# 09:00 IST Saturday, with a same-day 14:13 IST retry. GitHub drops or
+# delays scheduled runs under load; if the 09:00 run already recorded a
+# winner, the retry skips in seconds (guard step below).
 on:
   schedule:
-    - cron: "30 3 * * 6"
+    - cron: "30 3 * * 6"   # 09:00 IST Saturday (primary)
+    - cron: "43 8 * * 6"   # 14:13 IST Saturday (retry)
   workflow_dispatch: {}
 
 permissions:
@@ -16,18 +19,30 @@ concurrency:
 jobs:
   judge:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 300   # five full-story critique calls can be slow on large models
     steps:
       - uses: actions/checkout@v4
 
+      - name: Skip if this week's winner is already recorded
+        id: guard
+        run: |
+          ref="$(date -u +%G-W%V)"
+          if [ -f "data/winners/winner-${ref}.md" ]; then
+            echo "winner for week ${ref} already recorded; nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != 'true'
         with:
           python-version: "3.12"
 
       - name: Install pipeline (core only)
+        if: steps.guard.outputs.skip != 'true'
         run: pip install -r requirements-min.txt
 
       - name: Set up Ollama with the local model
+        if: steps.guard.outputs.skip != 'true'
         env:
           OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
         run: |
@@ -38,6 +53,7 @@ jobs:
           ollama pull "$OLLAMA_MODEL"
 
       - name: Score the week and pick the winner
+        if: steps.guard.outputs.skip != 'true'
         env:
           OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
           STORY_KEY: ${{ secrets.STORY_KEY }}
@@ -50,6 +66,7 @@ jobs:
           python run_agent.py judge
 
       - name: Commit the weekly winner record
+        if: steps.guard.outputs.skip != 'true'
         run: |
           git config user.name "story-pipeline-bot"
           git config user.email "actions@users.noreply.github.com"
@@ -62,4 +79,5 @@ jobs:
           fi
 
       - name: Show the ranking
+        if: steps.guard.outputs.skip != 'true'
         run: cat data/winners/winner-*.md || true
