@@ -7,6 +7,8 @@ ollama:
   temperature: 0.8
   max_tokens: 4096
   timeout: 600
+  repeat_penalty: 1.15       # deters stock-phrase repetition (1.0 = off)
+  top_p: 0.9
 
 search:
   provider: auto              # auto | tavily | serper | duckduckgo
@@ -27,6 +29,11 @@ story:
   chapters: 6
   chapter_target_words: 420
   author: Rajendran Subramaniam
+  # Author-provided pieces every professional book carries. Write once;
+  # every book and anthology includes them automatically. Leave a value
+  # empty ("") to skip that page.
+  author_bio: ""
+  dedication: ""
 
 paths:
   stories: stories

@@ -51,10 +51,9 @@ def cmd_write(cfg: dict, date: dt.date, force: bool) -> int:
         print(result["skipped"])
         return 0
     print(f"Story saved: {result['file']}")
-    print(f"Title: {result['title']}")
     print(f"Words: {result['words']} | dialogue share: {result['dialogue_share']:.0%}")
-    print(f"Theme: {result['theme']} | hook: {result['hook']}")
-    print(f"Pitch: {result['pitch']}")
+    print("Title, theme and pitch are sealed inside the encrypted story file;")
+    print("run the Export Story Backup workflow to read them.")
     return 0
 
 
@@ -67,8 +66,8 @@ def cmd_judge(cfg: dict, date: dt.date) -> int:
     if result.get("skipped"):
         print(result["skipped"])
         return 0
-    print(f"Weekly winner: {result['winner']} '{result['title']}' "
-          f"({result['total']}/100) - record: {result['record']}")
+    print(f"Weekly winner: {result['winner']} ({result['total']}/100) - "
+          f"record: {result['record']}")
     for r in sorted(result["scores"], key=lambda x: -x["total"]):
         print(f"  {r['file']}: {r['total']}/100")
     return 0
@@ -84,7 +83,7 @@ def cmd_produce(cfg: dict, date: dt.date) -> int:
         print(result["skipped"])
         return 0
     print(f"Book package: {result['book_dir']}")
-    print(f"EPUB: {result['epub']}")
+    print("EPUB: inside the sealed package (name contains the title)")
     print(f"Cover: {result['cover']}")
     print(f"Compliance: {'PASS' if result['compliance_pass'] else 'FAIL'}")
     return 0 if result["compliance_pass"] else 1
@@ -96,7 +95,7 @@ def cmd_bundle(cfg: dict, date: dt.date) -> int:
         print(result["skipped"])
         return 0
     print(f"Bundle: {result['book_dir']}")
-    print(f"EPUB: {result['epub']}")
+    print("EPUB: inside the sealed package (name contains the title)")
     print(f"Stories: {', '.join(result['stories'])} ({result['words']:,} words total)")
     print(f"Compliance: {'PASS' if result['compliance_pass'] else 'FAIL'}")
     return 0 if result["compliance_pass"] else 1

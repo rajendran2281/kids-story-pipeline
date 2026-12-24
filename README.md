@@ -243,13 +243,25 @@ public from what is not:
   every `data/stories/story-*.md` file is written as an encrypted blob
   (HMAC-SHA256 keystream + integrity tag, pure stdlib). The agents decrypt
   transparently; nobody browsing the repo can read a single story.
-- **Books stay out of the repo.** EPUBs, covers and illustrations are uploaded
-  as workflow artifacts (90-day retention); only the small record files
-  (`COMPLIANCE.md`, `UPLOAD-INSTRUCTIONS.md`, winner tables) are committed.
-  Download your book from the run's artifact each Sunday.
+- **Books stay out of the repo, and the artifact is sealed.** EPUBs, covers
+  and illustrations are packed into a password-protected 7-Zip archive
+  (AES-256, your STORY_KEY passphrase) before upload as a workflow artifact
+  (90-day retention). Open it with 7-Zip on your PC. Only the small record
+  files (`COMPLIANCE.md`, `UPLOAD-INSTRUCTIONS.md`, winner tables) are
+  committed. Even during the artifact's lifetime, nobody without your
+  passphrase can read the book.
 - **Plaintext backups on demand.** `python run_agent.py export [DIR]`
   decrypts the whole story archive into a plaintext folder
-  (default `story-backup-YYYY-MM-DD/`) for your local PC backup.
+  (default `story-backup-YYYY-MM-DD/`) for your local PC backup. On GitHub,
+  the manual **Export Story Backup** workflow (Actions tab → Run workflow)
+  does the same and hands you the backup as a sealed 7-Zip artifact, so
+  plaintext stories are never public, even in transit.
+- **Titles never appear on the public web.** No committed file, commit
+  message, log line or artifact name ever contains a story or book title;
+  all public records use story IDs (`story-YYYY-MM-DD`, `book-YYYY-Www`).
+  The exact title lives only inside the encrypted story archive and inside
+  the sealed artifact (`UPLOAD-INSTRUCTIONS.txt`). This keeps the book
+  unsearchable by name before and after KDP publication.
 - **KDP Select stays possible.** Because the manuscripts are not freely
   available anywhere, the 90-day Kindle Unlimited exclusivity option
   remains open to you if you want it.
@@ -274,6 +286,10 @@ Better models write better prose. Recommended local models for creative work:
 `qwen2.5:14b`, `mistral-nemo`, `llama3.1:8b` (minimum). Increase
 `story.chapter_target_words` or `story.chapters` for longer books; the writer
 verifies the real word count and expands short stories automatically.
+Two quality knobs in `config.yaml` fight stock-phrase repetition on small
+models: `ollama.repeat_penalty` (default 1.15; raise toward 1.2 if phrases
+still repeat, lower to 1.0 if prose becomes weird) and the banned-phrase list
+in `pipeline/qa.py`, which the revise loop and quality gates both enforce.
 
 ## License / responsibility
 
