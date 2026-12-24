@@ -3,7 +3,14 @@ name: Daily Story Writer
 # 09:00 IST Monday-Friday (GitHub Actions cron is UTC: 30 3 * * 1-5)
 on:
   schedule:
-    - cron: "30 3 * * 1-5"
+    # GitHub drops/delays scheduled runs under load (no SLA). Four weekday
+    # triggers: whichever fires first writes the story, the rest skip in
+    # ~1 minute (verified in production). Odd minutes dodge GitHub's
+    # top-of-hour rush.
+    - cron: "30 3 * * 1-5"   # 09:00 IST (primary)
+    - cron: "13 5 * * 1-5"   # 10:43 IST (first retry)
+    - cron: "43 8 * * 1-5"   # 14:13 IST (second retry)
+    - cron: "23 12 * * 1-5"  # 17:53 IST (last retry of the day)
   workflow_dispatch: {}   # manual "Run workflow" button for testing
 
 permissions:
@@ -16,7 +23,7 @@ concurrency:
 jobs:
   write:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 300   # headroom for slow CPU runs of larger models (qwen2.5:14b)
     steps:
       - uses: actions/checkout@v4
 
