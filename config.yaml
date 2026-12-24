@@ -28,12 +28,12 @@ story:
   min_words: 2000
   chapters: 6
   chapter_target_words: 420
-  author: Rajendran Subramaniam
+  author: Jayalakshmi B
   # Author-provided pieces every professional book carries. Write once;
   # every book and anthology includes them automatically. Leave a value
   # empty ("") to skip that page.
-  author_bio: ""
-  dedication: ""
+  author_bio: "Jayalakshmi B is a storyteller who writes warm, fast-moving contemporary adventures for curious kids aged 9-12. Her stories put children at the center of today's world, solving real problems with courage, friendship and cleverness."
+  dedication: "For every child who looks up and asks why - this story is for you."
 
 paths:
   stories: stories
