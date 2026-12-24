@@ -35,7 +35,7 @@ def produce_book(llm, cfg: dict, ref: _dt.date) -> dict:
     story = storage.parse_story(story_path)
     meta, body = story["metadata"], story["body"]
     title = meta.get("title", "Untitled Story")
-    log.info("producing '%s' from %s", title, story_path.name)
+    log.info("producing book package from %s", story_path.name)
 
     # 1b) Professional proofread pass (mechanical errors only)
     log.info("proofreading")
@@ -99,6 +99,12 @@ Any resemblance to real people is coincidental.</p>
 intelligence, disclosed to Amazon KDP at upload as required by KDP policy.</p>
 <p>Reading age: 9-12.</p>
 </section>"""), "Copyright", in_toc=False)
+    dedication = str(cfg["story"].get("dedication", "") or "").strip()
+    if dedication:
+        builder.add_doc("dedication", "dedication.xhtml", epub.xhtml_page("Dedication", f"""
+<section id="dedication">
+<p class="author">{_e(dedication)}</p>
+</section>"""), "Dedication", in_toc=False)
 
     illus_idx = 0
     for i, (ch_title, ch_text) in enumerate(chapters, start=1):
@@ -117,12 +123,16 @@ intelligence, disclosed to Amazon KDP at upload as required by KDP policy.</p>
 </section>"""
         builder.add_doc(f"ch{i}", f"ch{i}.xhtml", epub.xhtml_page(ch_title, doc), ch_title)
 
+    bio = str(cfg["story"].get("author_bio", "") or "").strip()
+    bio_html = (f'<h2 class="chapter">About the Author</h2>\n<p>{_e(bio)}</p>\n'
+                if bio else "")
     builder.add_doc("backmatter", "back.xhtml", epub.xhtml_page("The End", f"""
 <section id="backmatter">
 <p class="break">* * *</p>
 <p class="first">Thank you for reading!</p>
 <p>If you enjoyed this story, a short review on Amazon helps other readers find it.</p>
 <p>&#8212; {_e(cfg['story']['author'])}</p>
+{bio_html}
 </section>"""), "About", in_toc=True)
     epub_path = book_dir / f"{_slug(title)}.epub"
     builder.write(str(epub_path))
@@ -149,7 +159,12 @@ intelligence, disclosed to Amazon KDP at upload as required by KDP policy.</p>
 
     # 7) Upload instructions record
     instructions = _upload_instructions(title, cfg, checks, Path(cover_file).name)
-    (book_dir / "UPLOAD-INSTRUCTIONS.md").write_text(instructions, encoding="utf-8")
+    # The full guide (with the exact title and pricing math) travels ONLY
+    # inside the sealed artifact as .txt; the committed .md copy carries no
+    # title, blurb or story text, so nothing searchable ever names the book.
+    (book_dir / "UPLOAD-INSTRUCTIONS.txt").write_text(instructions, encoding="utf-8")
+    (book_dir / "UPLOAD-INSTRUCTIONS.md").write_text(_public_record(
+        Path(cover_file).name), encoding="utf-8")
 
     ok = compliance.all_pass(checks)
     log.info("book package at %s — compliance %s", book_dir.name,
@@ -171,6 +186,27 @@ def _split_chapters(body: str) -> list[tuple[str, str]]:
     return [(f"Chapter {i}", c) for i, c in enumerate(chunks, start=1)]
 
 
+def _public_record(cover_name: str = "cover-kdp.jpg") -> str:
+    """Title-free summary committed to the public repo (KDP web-safety)."""
+    return """# KDP book package - public record
+
+This week's book package was built and passed compliance. It travels as a
+sealed artifact (password-protected 7-Zip, STORY_KEY passphrase).
+
+Inside the sealed package:
+- `*.epub` - the eBook content file (title on its title page and cover)
+- `%s` - 1600x2560 KDP cover
+- illustrations with alt text
+- `COMPLIANCE.md` - pre-upload checklist results
+- `UPLOAD-INSTRUCTIONS.txt` - the full step-by-step KDP upload guide with
+  the exact title, pricing math and AI-disclosure answers
+
+No title, blurb or story text appears in this public record on purpose:
+nothing in this repository may reveal the book's name or content to web
+search engines before (or after) publication.
+""" % cover_name
+
+
 def _upload_instructions(title: str, cfg: dict, checks: list[dict],
                          cover_name: str = "cover-kdp.jpg") -> str:
     fails = [c for c in checks if not c["pass"]]
@@ -178,12 +214,18 @@ def _upload_instructions(title: str, cfg: dict, checks: list[dict],
             + "\n".join(f"- {c['check']}: {c['detail']}" for c in fails)) if fails else ""
     return f"""# Upload "{title}" to Amazon KDP
 
+This package reached you inside a password-protected 7-Zip archive
+(`*-sealed.7z`) — you opened it with your STORY_KEY passphrase. Keep the
+extracted folder somewhere safe on your PC; GitHub holds no readable copy.
+
 ## Files in this folder
 - `*.epub` — upload this as the eBook content file
 - `{cover_name}` — 1600x2560 portrait cover image (JPEG on a production server), upload as the cover
 - `COMPLIANCE.md` — pre-upload checklist results
 
 ## KDP steps
+0. Author bio (paste into your KDP author profile and book pages):
+   "{cfg['story'].get('author_bio', '')}"
 1. Sign in at kdp.amazon.com, Create → Kindle eBook.
 2. Title: {title}; Author: {cfg['story']['author']}.
 3. Description: use the story's one-line pitch expanded into 2-3 sentences.

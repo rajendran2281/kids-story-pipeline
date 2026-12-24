@@ -21,7 +21,7 @@ def _good_title(llm, title: str, cfg: dict, date) -> str:
             return title
         problems = "; ".join(f"{g['check']} ({g['detail']})"
                              for g in gates if not g["pass"])
-        log.info("title gate rejected '%s': %s", title, problems)
+        log.info("title gate rejected the proposed title: %s", problems)
         title = llm.chat(system, prompts.TITLE_FIX_USER.format(
             bad_title=title, problems=problems)).strip().strip('"\'').strip()
     log.warning("keeping best-attempt title after 3 tries: %s", title)
@@ -73,7 +73,7 @@ def write_story(llm, researcher: search.Researcher, cfg: dict, date: _dt.date,
     chapter_texts, total = [], 0
     prev_ending = "(this is the first chapter)"
     for i, ch in enumerate(outline["chapters"], start=1):
-        log.info("writing chapter %d/%d: %s", i, len(outline["chapters"]), ch.get("title"))
+        log.info("writing chapter %d/%d", i, len(outline["chapters"]))
         text = llm.chat(
             prompts.WRITER_SYSTEM.format(audience=cfg["story"]["audience"],
                                          language=cfg["story"]["language"]),

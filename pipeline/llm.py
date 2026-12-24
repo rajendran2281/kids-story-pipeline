@@ -30,6 +30,8 @@ class LLM:
         self.temperature = cfg["ollama"]["temperature"]
         self.max_tokens = cfg["ollama"]["max_tokens"]
         self.timeout = cfg["ollama"]["timeout"]
+        self.repeat_penalty = cfg["ollama"].get("repeat_penalty", 1.15)
+        self.top_p = cfg["ollama"].get("top_p", 0.9)
 
     def chat(self, system: str, user: str, temperature: float | None = None,
              json_mode: bool = False) -> str:
@@ -43,6 +45,11 @@ class LLM:
             "options": {
                 "temperature": self.temperature if temperature is None else temperature,
                 "num_predict": self.max_tokens,
+                # repeat_penalty: pushes the model off repeated stock phrases
+                # (the #1 quality complaint on small CPU models). 1.0 = off,
+                # 1.1-1.3 is the useful range; too high breaks prose.
+                "repeat_penalty": self.repeat_penalty,
+                "top_p": self.top_p,
             },
         }
         if json_mode:

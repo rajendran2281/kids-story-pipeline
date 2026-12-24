@@ -44,6 +44,10 @@ AI_TELLS = [
     r"let out a breath", r"released a breath (he|she) didn't",
     r"(he|she|they) felt a (surge|wave|pang) of",
     r"in that moment,? (he|she|they)",
+    # stock beats measured in real 8B-model output (first production story)
+    r"barely above a whisper", r"eyes lit up", r"mind (was )?racing",
+    r"mind reeling", r"exchanged uneasy glances", r"jaws dropped",
+    r"stomach (drop|dropped|sank)", r"heart skipped a beat",
     # structural AI symmetry habits
     r"no longer .{0,20},? but", r"not just .{0,30},? but .{0,30} too",
     r"little by little", r"step by step", r"one thing was (clear|certain)",

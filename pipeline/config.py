@@ -51,6 +51,8 @@ def load_config(config_path: str | None = None) -> dict:
         "chapter_target_words": int(story.get("chapter_target_words", 420)),
         "language": story.get("language", "English"),
         "author": env.get("BOOK_AUTHOR", story.get("author", "Rajendran Subramaniam")),
+        "author_bio": story.get("author_bio", ""),
+        "dedication": story.get("dedication", ""),
     }
     quality = cfg.get("quality", {})
     cfg["quality"] = {

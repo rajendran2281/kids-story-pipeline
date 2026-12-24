@@ -65,7 +65,7 @@ def judge_week(llm, cfg: dict, ref: _dt.date, min_stories: int = 2) -> dict:
 
     # 3) Justification + polish notes from the judge model
     summaries = "\n".join(
-        f"- story-{r['date']} '{r['title']}': total {r['total']}/100 — "
+        f"- story-{r['date']}: total {r['total']}/100 — "
         f"{r.get('one_line_verdict', '')}" for r in scored)
     pick = llm.json_chat(prompts.JUDGE_SYSTEM, prompts.JUDGE_PICK_USER.format(
         score_summaries=summaries))
@@ -81,20 +81,20 @@ def judge_week(llm, cfg: dict, ref: _dt.date, min_stories: int = 2) -> dict:
     for r in sorted(scored, key=lambda x: -x["total"]):
         sc = r["scores"]
         lines.append(
-            f"| story-{r['date']} '{r['title']}' | {r['total']} | "
+            f"| story-{r['date']} | {r['total']} | "
             f"{sc.get('emotional_resonance', '-')} | {sc.get('dialogue_quality', '-')} | "
             f"{sc.get('plot_pacing', '-')} | {sc.get('protagonist_agency', '-')} | "
             f"{sc.get('originality', '-')} | {sc.get('contemporary_hook', '-')} | "
             f"{sc.get('prose_quality', '-')} | {sc.get('age_fit_safety', '-')} | "
             f"{sc.get('length_craft', '-')} | {sc.get('illustration_potential', '-')} |")
     lines += ["", f"## Winner", "",
-              f"**story-{best['date']} — '{best['title']}'**", "",
+              f"**Winner: story-{best['date']}**", "",
               pick.get("justification", ""), "", "## Polish notes for Agent P", ""]
     for note in pick.get("polish_notes", []):
         lines.append(f"- {note}")
     record = "\n".join(lines) + "\n"
     path = storage.save_winner(paths["winners"], ref, record)
-    log.info("winner: %s saved to %s", best["title"], path.name)
+    log.info("winner saved to %s", path.name)
     return {"winner": f"story-{best['date']}", "title": best["title"],
             "total": best["total"], "record": path.name, "scores": scored,
             "justification": pick.get("justification", ""),

@@ -94,6 +94,12 @@ assistance of artificial intelligence, disclosed to Amazon KDP at upload as
 required by KDP policy.</p>
 <p>Reading age: 9-12.</p>
 </section>"""), "Copyright", in_toc=False)
+    dedication = str(cfg["story"].get("dedication", "") or "").strip()
+    if dedication:
+        builder.add_doc("dedication", "dedication.xhtml", epub.xhtml_page("Dedication", f"""
+<section id="dedication">
+<p class="author">{_e(dedication)}</p>
+</section>"""), "Dedication", in_toc=False)
 
     full_text = []
     # one interior illustration per story, reused from the weekly packages
@@ -141,6 +147,17 @@ required by KDP policy.</p>
                         epub.xhtml_page(story_title, "\n".join(doc)),
                         f"{idx}. {story_title}")
 
+    bio = str(cfg["story"].get("author_bio", "") or "").strip()
+    bio_html = (f'<h2 class="chapter">About the Author</h2>\n<p>{_e(bio)}</p>\n'
+                if bio else "")
+    builder.add_doc("backmatter", "back.xhtml", epub.xhtml_page("The End", f"""
+<section id="backmatter">
+<p class="break">* * *</p>
+<p class="first">Thank you for reading!</p>
+<p>If you enjoyed these stories, a short review on Amazon helps other readers find them.</p>
+<p>&#8212; {_e(cfg['story']['author'])}</p>
+{bio_html}
+</section>"""), "About", in_toc=True)
     epub_path = book_dir / f"{_slug(title)}.epub"
     builder.write(str(epub_path))
     epub_mb = Path(epub_path).stat().st_size / 1024 / 1024
@@ -193,7 +210,18 @@ At $5.99: ${(5.99 * 0.70 - 0.70 * fee):.2f} per sale. At $6.99: ${(6.99 * 0.70 -
    is enrolled in KDP Select it must stay exclusive to Amazon for 90 days -
    many publishers keep singles in Kindle Unlimited and bundles wide.
 """
-    (book_dir / "UPLOAD-INSTRUCTIONS.md").write_text(instructions, encoding="utf-8")
+    # Full guide (title + blurb) travels ONLY inside the sealed artifact.
+    (book_dir / "UPLOAD-INSTRUCTIONS.txt").write_text(instructions, encoding="utf-8")
+    (book_dir / "UPLOAD-INSTRUCTIONS.md").write_text(
+        "# Monthly anthology - public record\n\n"
+        "This month's anthology was built and passed compliance. It travels as a\n"
+        "sealed artifact (password-protected 7-Zip, STORY_KEY passphrase).\n\n"
+        "Inside the sealed package: the anthology EPUB, cover, COMPLIANCE.md and\n"
+        "UPLOAD-INSTRUCTIONS.txt with the exact title, blurb, pricing math and\n"
+        "series setup steps.\n\n"
+        "No title, blurb or story text appears in this public record on purpose:\n"
+        "nothing in this repository may reveal the book's name or content to web\n"
+        "search engines before (or after) publication.\n", encoding="utf-8")
 
     ok = compliance.all_pass(checks)
     log.info("bundle at %s - compliance %s", book_dir.name,
