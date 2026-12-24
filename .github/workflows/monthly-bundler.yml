@@ -2,10 +2,13 @@ name: Monthly Story Bundler
 
 # 1st of every month, 09:00 IST (30 3 UTC): assemble last month's winners
 # into ONE anthology EPUB - the highest-margin product ($4.99-$6.99, 70%).
-# No LLM needed: bundling is deterministic.
+# No LLM needed: bundling is deterministic. A retry fires on the 2nd at
+# 14:13 IST in case GitHub drops the 1st (the guard skips in seconds if
+# the anthology is already committed).
 on:
   schedule:
-    - cron: "30 3 1 * *"
+    - cron: "30 3 1 * *"   # 09:00 IST on the 1st (primary)
+    - cron: "43 8 2 * *"   # 14:13 IST on the 2nd (retry)
   workflow_dispatch: {}
 
 permissions:
@@ -22,17 +25,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Skip if last month's anthology is already built
+        id: guard
+        run: |
+          # the bundler assembles the PREVIOUS calendar month
+          prev="$(date -u -d "$(date -u +%Y-%m-01) - 1 day" +%Y-%m)"
+          if [ -f "data/books/bundle-${prev}/COMPLIANCE.md" ]; then
+            echo "anthology for ${prev} already built; nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != 'true'
         with:
           python-version: "3.12"
 
       - name: Install pipeline (core only; cover uses sd-turbo)
+        if: steps.guard.outputs.skip != 'true'
         run: |
           pip install -r requirements-min.txt
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install diffusers transformers accelerate safetensors Pillow
 
       - name: Bundle last month's winners into one anthology
+        if: steps.guard.outputs.skip != 'true'
         env:
           SD_MODEL_ID: ${{ vars.SD_MODEL_ID || 'stabilityai/sd-turbo' }}
           SD_STEPS: ${{ vars.SD_STEPS || '4' }}
@@ -47,14 +63,26 @@ jobs:
           fi
           python run_agent.py bundle
 
-      - name: Upload the anthology as a workflow artifact
+      - name: Seal the anthology (AES-256, STORY_KEY passphrase)
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          STORY_KEY: ${{ secrets.STORY_KEY }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full >/dev/null
+          bundle_dir=$(ls -d data/books/bundle-* | head -n 1)
+          7z a -p"$STORY_KEY" -mhe=on -bd "${bundle_dir##*/}-sealed.7z" "$bundle_dir"
+          echo "sealed: ${bundle_dir##*/}-sealed.7z"
+
+      - name: Upload the sealed anthology as a workflow artifact
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: kdp-bundle-${{ github.run_number }}
-          path: data/books/bundle-*/
+          path: data/books/*-sealed.7z
           retention-days: 90
 
       - name: Commit the bundle to the archive
+        if: steps.guard.outputs.skip != 'true'
         run: |
           git config user.name "story-pipeline-bot"
           git config user.email "actions@users.noreply.github.com"
