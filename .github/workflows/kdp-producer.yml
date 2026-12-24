@@ -1,9 +1,12 @@
 name: KDP Book Producer
 
-# 09:00 IST Sunday
+# 09:00 IST Sunday, with a same-day 14:13 IST retry. GitHub drops or
+# delays scheduled runs under load; if the 09:00 run already built this
+# week's book (record committed), the retry skips in seconds.
 on:
   schedule:
-    - cron: "30 3 * * 0"
+    - cron: "30 3 * * 0"   # 09:00 IST Sunday (primary)
+    - cron: "43 8 * * 0"   # 14:13 IST Sunday (retry)
   workflow_dispatch: {}
 
 permissions:
@@ -28,17 +31,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Skip if this week's book is already built
+        id: guard
+        run: |
+          ref="$(date -u +%G-W%V)"
+          if [ -f "data/books/book-${ref}/COMPLIANCE.md" ]; then
+            echo "book for week ${ref} already built; nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != 'true'
         with:
           python-version: "3.12"
 
       - name: Install pipeline (core + CPU-only image stack)
+        if: steps.guard.outputs.skip != 'true'
         run: |
           pip install -r requirements-min.txt
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install diffusers transformers accelerate safetensors Pillow
 
       - name: Set up Ollama with the local model
+        if: steps.guard.outputs.skip != 'true'
         env:
           OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
         run: |
@@ -49,6 +64,7 @@ jobs:
           ollama pull "$OLLAMA_MODEL"
 
       - name: Illustrate, typeset and package the winning story
+        if: steps.guard.outputs.skip != 'true'
         env:
           OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
           BOOK_AUTHOR: ${{ vars.BOOK_AUTHOR || 'Rajendran Subramaniam' }}
@@ -61,14 +77,26 @@ jobs:
           fi
           python run_agent.py produce
 
-      - name: Upload the book package as a workflow artifact
+      - name: Seal the book package (AES-256, STORY_KEY passphrase)
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          STORY_KEY: ${{ secrets.STORY_KEY }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full >/dev/null
+          book_dir=$(ls -d data/books/book-* | head -n 1)
+          7z a -p"$STORY_KEY" -mhe=on -bd "${book_dir##*/}-sealed.7z" "$book_dir"
+          echo "sealed: ${book_dir##*/}-sealed.7z"
+
+      - name: Upload the sealed book as a workflow artifact
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: kdp-book-${{ github.run_number }}
-          path: data/books/book-*/
+          path: data/books/*-sealed.7z
           retention-days: 90
 
       - name: Commit the book record to the archive
+        if: steps.guard.outputs.skip != 'true'
         run: |
           git config user.name "story-pipeline-bot"
           git config user.email "actions@users.noreply.github.com"
@@ -83,4 +111,5 @@ jobs:
           fi
 
       - name: Show compliance results
+        if: steps.guard.outputs.skip != 'true'
         run: cat data/books/book-*/COMPLIANCE.md || true
