@@ -6,7 +6,8 @@ ollama:
   model: llama3.1:8b          # or qwen2.5:14b, mistral-nemo, gemma2:9b...
   temperature: 0.8
   max_tokens: 4096
-  timeout: 600
+  timeout: 1800
+  num_ctx: 8192
   repeat_penalty: 1.15       # deters stock-phrase repetition (1.0 = off)
   top_p: 0.9
 
