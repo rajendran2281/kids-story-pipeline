@@ -30,6 +30,7 @@ class LLM:
         self.temperature = cfg["ollama"]["temperature"]
         self.max_tokens = cfg["ollama"]["max_tokens"]
         self.timeout = cfg["ollama"]["timeout"]
+        self.num_ctx = cfg["ollama"].get("num_ctx", 8192)
         self.repeat_penalty = cfg["ollama"].get("repeat_penalty", 1.15)
         self.top_p = cfg["ollama"].get("top_p", 0.9)
 
@@ -45,6 +46,8 @@ class LLM:
             "options": {
                 "temperature": self.temperature if temperature is None else temperature,
                 "num_predict": self.max_tokens,
+                # full context so long writer prompts are never truncated
+                "num_ctx": self.num_ctx,
                 # repeat_penalty: pushes the model off repeated stock phrases
                 # (the #1 quality complaint on small CPU models). 1.0 = off,
                 # 1.1-1.3 is the useful range; too high breaks prose.
