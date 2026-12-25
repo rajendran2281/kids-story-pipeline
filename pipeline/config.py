@@ -57,9 +57,9 @@ def load_config(config_path: str | None = None) -> dict:
         "chapters": int(story.get("chapters", 6)),
         "chapter_target_words": int(story.get("chapter_target_words", 420)),
         "language": story.get("language", "English"),
-        "author": env.get("BOOK_AUTHOR", story.get("author", "Rajendran Subramaniam")),
-        "author_bio": story.get("author_bio", ""),
-        "dedication": story.get("dedication", ""),
+        "author": env.get("BOOK_AUTHOR", story.get("author", "Jayalakshmi B")),
+        "author_bio": story.get("author_bio", "Jayalakshmi B is a storyteller who writes warm, fast-moving contemporary adventures for curious kids aged 9-12. Her stories put children at the center of today's world, solving real problems with courage, friendship and cleverness."),
+        "dedication": story.get("dedication", "For every child who looks up and asks why - this story is for you."),
     }
     quality = cfg.get("quality", {})
     cfg["quality"] = {
