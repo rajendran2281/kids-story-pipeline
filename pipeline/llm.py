@@ -2,6 +2,7 @@
 Uses requests when installed, else the standard library urllib."""
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 
@@ -57,7 +58,20 @@ class LLM:
         }
         if json_mode:
             payload["format"] = "json"
-        result = _post_json(f"{self.host}/api/chat", payload, self.timeout)
+        # One automatic retry on a timed-out/unreachable model: a large CPU
+        # model can stall on a single call without being broken, and losing
+        # an hour of writing to one slow request is unacceptable.
+        result = None
+        for attempt in range(2):
+            try:
+                result = _post_json(f"{self.host}/api/chat", payload, self.timeout)
+                break
+            except OllamaError as e:
+                retryable = ("timed out" in str(e)) or ("cannot reach" in str(e))
+                if attempt == 0 and retryable:
+                    time.sleep(15)
+                    continue
+                raise
         content = result.get("message", {}).get("content", "")
         if not content:
             raise OllamaError(f"empty response from model {self.model}")
