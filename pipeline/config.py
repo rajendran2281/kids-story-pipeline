@@ -19,14 +19,20 @@ def load_config(config_path: str | None = None) -> dict:
 
     env = _load_dotenv(PROJECT_ROOT / ".env")
 
-    cfg["ollama"] = {
-        "host": env.get("OLLAMA_HOST", cfg.get("ollama", {}).get("host", "http://localhost:11434")),
-        "model": env.get("OLLAMA_MODEL", cfg.get("ollama", {}).get("model", "llama3.1:8b")),
-        "temperature": cfg.get("ollama", {}).get("temperature", 0.8),
-        "max_tokens": cfg.get("ollama", {}).get("max_tokens", 4096),
-        "timeout": cfg.get("ollama", {}).get("timeout", 1800),
-        num_ctx: 8192
-    }
+   cfg["ollama"] = {
+    "host": env.get("OLLAMA_HOST", cfg.get("ollama", {}).get("host", "http://localhost:11434")),
+    "model": env.get("OLLAMA_MODEL", cfg.get("ollama", {}).get("model", "llama3.1:8b")),
+    "temperature": cfg.get("ollama", {}).get("temperature", 0.8),
+    "max_tokens": cfg.get("ollama", {}).get("max_tokens", 4096),
+    # Per-request timeout. Large CPU models (qwen2.5:14b) can take more
+    # than 10 minutes for a single long call (outline with a big prompt).
+    "timeout": int(env.get("OLLAMA_TIMEOUT",
+                           cfg.get("ollama", {}).get("timeout", 1800))),
+    # Context window: writer prompts (rules + outline + chapter text)
+    # exceed Ollama's small 2k default, which silently truncates them.
+    "num_ctx": int(env.get("OLLAMA_NUM_CTX",
+     cfg.get("ollama", {}).get("num_ctx", 8192))),
+}
     cfg["search"] = {
         "provider": env.get("SEARCH_PROVIDER", cfg.get("search", {}).get("provider", "auto")),
         "tavily_key": env.get("TAVILY_API_KEY", ""),
