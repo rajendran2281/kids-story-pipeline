@@ -19,7 +19,10 @@ Web-safety rules (public repo, KDP):
   - the SPOKEN text may contain the book title (a private call to the
     owner's phone), but it is never printed, logged or committed;
   - data/status/call-log.jsonl stores only week, outcome and counts;
-  - the CallMeBot response body is never echoed (it quotes the text).
+  - the CallMeBot response body is never echoed (it quotes the text);
+    it IS inspected in memory though: CallMeBot answers HTTP 200 even
+    when it skips the call (FLOOD / not authorized), and a skipped call
+    must be logged as failed so the Monday backstop retries it.
 """
 import datetime as _dt
 import json
@@ -176,11 +179,31 @@ def build_script(st: dict) -> str:
     return script[:MAX_CHARS]
 
 
-def _http_get(url: str, timeout: int = 30) -> int:
-    """One GET to CallMeBot. Returns the HTTP status code.
-    The response body is intentionally discarded: it echoes the message."""
+def _http_get(url: str, timeout: int = 30) -> tuple[int, str]:
+    """One GET to CallMeBot. Returns (HTTP status code, response body).
+    The body is needed to detect skipped calls (CallMeBot answers HTTP 200
+    even when it skips the call, e.g. "FLOOD"). The body echoes the
+    message text, so it is only inspected in memory, never printed."""
     with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return resp.status
+        return resp.status, resp.read().decode("utf-8", "replace")
+
+
+def _classify_body(body: str) -> str | None:
+    """Inspect the response body in memory for a skip marker. Returns a
+    short, title-free reason string, or None when the call was placed.
+    Markers are matched case-insensitively; the spoken script (echoed in
+    the body) is Tamil and never matches them."""
+    low = body.lower()
+    if "flood" in low:
+        return ("call skipped by CallMeBot (capacity/flood) "
+                "- the backstop run will retry")
+    if "not authorized" in low or "is not received" in low:
+        return ("call rejected (user not authorized - open "
+                "@CallMeBot_API in Telegram once and allow it)")
+    if "error:" in low or ("apikey" in low and "not" in low) \
+            or "subscription" in low:
+        return "call rejected by CallMeBot (service error) - backstop will retry"
+    return None
 
 
 def _hit(endpoint: str, params: dict, label: str) -> dict:
@@ -188,12 +211,16 @@ def _hit(endpoint: str, params: dict, label: str) -> dict:
     script) and the response body are never printed or logged."""
     url = f"{endpoint}?{urllib.parse.urlencode(params)}"
     try:
-        code = _http_get(url)
+        code, body = _http_get(url)
     except Exception as exc:  # noqa: BLE001 - report any transport error
         return {"transport": label, "ok": False,
                 "detail": f"call request failed ({type(exc).__name__})"}
     if code == 200:
-        return {"transport": label, "ok": True, "detail": "call accepted (HTTP 200)"}
+        reason = _classify_body(body)
+        if reason is None:
+            return {"transport": label, "ok": True,
+                    "detail": "call accepted (call placed)"}
+        return {"transport": label, "ok": False, "detail": reason}
     return {"transport": label, "ok": False, "detail": f"call rejected (HTTP {code})"}
 
 
@@ -203,10 +230,11 @@ def send_call(script: str, transport: str = "telegram", user: str = "",
     """Place the call on the free Telegram voice-call API (default), the GSM
     call API, or both. Only transports with credentials are attempted."""
     results = []
-    if transport in ("telegram", "both") and user and apikey:
-        results.append(_hit(TELEGRAM_ENDPOINT,
-                            {"user": user, "text": script, "apikey": apikey,
-                             "lang": voice, "rpt": "2"}, "telegram"))
+    if transport in ("telegram", "both") and user:
+        tg: dict = {"user": user, "text": script, "lang": voice, "rpt": "2"}
+        if apikey:
+            tg["apikey"] = apikey        # optional for Telegram calls
+        results.append(_hit(TELEGRAM_ENDPOINT, tg, "telegram"))
     if transport in ("gsm", "both") and phone and apikey:
         results.append(_hit(CALL_ENDPOINT,
                             {"phone": phone, "text": script, "apikey": apikey,
@@ -275,20 +303,19 @@ def main() -> int:
     if dry:
         print("dry run: call not placed, nothing logged")
         return 0
-    if not apikey:
-        print("CALLMEBOT_APIKEY missing - call not placed")
-        print("one-time setup (free): install Telegram, allow calls "
-              "(Settings > Privacy and Security > Calls > Everybody), "
-              "send /start to @CallMeBot_txtbot, save the APIKEY, then add "
-              "repo secrets CALLMEBOT_USER (@your-username) and CALLMEBOT_APIKEY")
-        return 0  # not a failure: the factory keeps running without the call
     if transport in ("telegram", "both") and not user:
         print("CALLMEBOT_USER missing (your Telegram @username or +91 number) "
               "- Telegram call skipped")
+        print("one-time setup (free): install Telegram, allow calls "
+              "(Settings > Privacy and Security > Calls > Everybody), "
+              "authorize once via t.me/CallMeBot_API, then add repo secret "
+              "CALLMEBOT_USER (@your-username). No APIKEY needed for "
+              "Telegram calls.")
         if transport == "telegram":
-            return 0
-    if transport in ("gsm", "both") and not phone:
-        print("CALLMEBOT_PHONE missing - GSM call skipped")
+            return 0  # not a failure: the factory keeps running without the call
+    if transport in ("gsm", "both") and (not phone or not apikey):
+        print("CALLMEBOT_PHONE / CALLMEBOT_APIKEY missing - GSM call skipped "
+              "(the paid GSM fallback needs both)")
         if transport == "gsm":
             return 0
     if not force:

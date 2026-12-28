@@ -223,6 +223,93 @@ def _repetitive(text: str) -> bool:
     return False
 
 
+def tell_matches(text: str) -> list[str]:
+    """Actual stock-phrase snippets found in the text (for prompt feedback)."""
+    hits = []
+    for pat in AI_TELLS + CLICHES + MORALIZING:
+        for m in re.finditer(pat, text, re.I):
+            snippet = m.group(0).strip()
+            if snippet.lower() not in [h.lower() for h in hits]:
+                hits.append(snippet)
+    return hits
+
+
+def _repeated_ngrams(text: str) -> dict[str, int]:
+    """5-word phrases that appear 3+ times (the repetition check's target)."""
+    words = re.findall(r"\b\w+\b", text.lower())
+    grams = [" ".join(words[i:i + 5]) for i in range(len(words) - 4)]
+    return {g: c for g, c in
+            ((g, grams.count(g)) for g in set(grams)) if c >= 3}
+
+
+def flagged_sentences(text: str, cfg: dict, cap: int = 20) -> list[tuple[int, str]]:
+    """Sentences carrying stock AI phrasing or 3x-repeated 5-grams, as
+    (character offset, sentence) pairs, at most `cap` of them."""
+    repeated = set(_repeated_ngrams(text))
+    flagged = []
+    for m in re.finditer(r"[^.!?\n]+[.!?]*", text):
+        raw = m.group(0)
+        s = raw.strip()
+        if not s:
+            continue
+        low = s.lower()
+        hit = any(re.search(p, s, re.I) for p in AI_TELLS + CLICHES + MORALIZING)
+        hit = hit or any(g in low for g in repeated)
+        if hit:
+            lead = len(raw) - len(raw.lstrip())
+            flagged.append((m.start() + lead, s))
+    # keep the most tell-dense sentences when over the cap
+    if len(flagged) > cap:
+        def _density(pair):
+            return sum(1 for p in AI_TELLS + CLICHES + MORALIZING
+                       if re.search(p, pair[1], re.I))
+        flagged.sort(key=_density, reverse=True)
+        flagged = flagged[:cap]
+        flagged.sort()  # document order
+    return flagged
+
+
+def surgical_revision(llm, cfg: dict, text: str) -> tuple[str, int]:
+    """Cheap sentence-level repair: rewrite ONLY the flagged sentences in one
+    small LLM call instead of a 60-minute full-story rewrite. Returns
+    (text, number of sentences replaced). Keeps the original when the repair
+    does not reduce the flag count (never makes things worse)."""
+    flagged = flagged_sentences(text, cfg)
+    if not flagged:
+        return text, 0
+    items = "\n".join(f"{i}: {s}" for i, (off, s) in enumerate(flagged, 1))
+    log.info("surgical revision: %d flagged sentences", len(flagged))
+    try:
+        out = llm.json_chat(prompts.EDITOR_SYSTEM, prompts.SURGICAL_USER.format(
+            items=items))
+    except Exception as exc:  # noqa: BLE001 - a failed repair must not kill the run
+        log.warning("surgical revision call failed (%s) - keeping original",
+                    type(exc).__name__)
+        return text, 0
+    rewrites = {int(r.get("id")): (r.get("text") or "").strip()
+                for r in (out.get("rewrites") or [])
+                if isinstance(r, dict) and r.get("id") is not None}
+    original = text
+    n_tells_before = len(tell_matches(text))
+    fixed = 0
+    for i, (off, sent) in sorted(enumerate(flagged, 1), key=lambda x: x[1][0],
+                                 reverse=True):
+        new = rewrites.get(i)
+        if new and new.lower() != sent.lower() and storage.word_count(new) >= 3:
+            assert text[off:off + len(sent)].lower() == sent.lower()
+            text = text[:off] + new + text[off + len(sent):]
+            fixed += 1
+    if not fixed:
+        log.info("surgical revision: model returned no usable rewrites")
+        return original, 0
+    # accept only if the stock-phrase count actually dropped
+    if len(tell_matches(text)) >= n_tells_before:
+        log.info("surgical revision did not help - keeping original prose")
+        return original, 0
+    log.info("surgical revision: %d/%d sentences rewritten", fixed, len(flagged))
+    return text, fixed
+
+
 def critique(llm, metadata: dict, text: str) -> dict:
     """Rubric score via the judge prompts. Returns the score dict."""
     result = llm.json_chat(prompts.JUDGE_SYSTEM, prompts.JUDGE_USER.format(
@@ -240,6 +327,11 @@ def revise_loop(llm, cfg: dict, metadata: dict, text: str) -> tuple[str, dict]:
     the score without breaking the deterministic checks."""
     gate = cfg["quality"]["story_gate"]
     max_revisions = cfg["quality"]["max_revisions"]
+    # cheap sentence surgery FIRST: fixes stock phrasing without the
+    # 60-minute full-story rewrite that used to blow the runner timeout
+    text, fixed = surgical_revision(llm, cfg, text)
+    if fixed:
+        log.info("quality gate: %d sentences repaired surgically", fixed)
     best = critique(llm, metadata, text)
     log.info("quality score: %s/100 (gate %s)", best["total"], gate)
     revisions = 0

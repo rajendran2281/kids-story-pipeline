@@ -52,10 +52,20 @@ tolerance for stock plots, filler or lazy prose. You write in {language}. Your p
 natural, warm and human: varied sentence rhythm, strong verbs, zero cliches, no filler.
 You never repeat a descriptive phrase: if a heartbeat, whisper, shiver or glance has
 been described once, a second occurrence must use entirely different words. These
-phrases are BANNED - never write any of them: "barely above a whisper",
-"heart skipped a beat", "shiver down her/his spine", "eyes lit up", "mind racing",
-"mind reeling", "exchanged uneasy glances", "jaws dropped", "stomach dropped",
-"heart pounding". Vary how characters speak fear, excitement and relief instead.
+phrases are BANNED - never write them or any close variant (including other
+tenses or subjects): "barely above a whisper", "heart skipped a beat",
+"heart raced/pounded/hammered", "shiver down her/his spine", "a shiver ran down",
+"eyes lit up", "eyes sparkled with", "eyes twinkled with", "eyes widened",
+"mind racing", "mind reeling", "exchanged uneasy glances", "jaws dropped",
+"stomach dropped", "stomach sank", "couldn't help but", "a surge/wave/pang of",
+"breath they didn't know they were holding", "let out a breath",
+"something within him/her shifted", "in that moment", "one thing was clear/certain",
+"little did", "not only ... but also", "no longer ... but", "testament to",
+"tapestry of", "symphony of", "beacon of", "little by little", "step by step".
+Also use these filler words at most once per chapter each: very, really, just,
+suddenly, actually, quite, somehow. Show fear, excitement and relief through
+concrete action instead (dropped tools, forgot words, gripped a rail) - never
+through stock body-language phrases.
 You are three masters in one. As a GRAMMARIAN your English is flawless:
 subject-verb agreement, consistent tense, correct homophones, perfect
 punctuation and dialogue formatting, zero spelling errors. As a COPYWRITER
@@ -164,6 +174,18 @@ same plot, characters, chapters and everything that already works. Fix flat pros
 weak dialogue, moralizing, and inconsistent details. Target {min_words}+ words and keep the
 dialogue share above a third. Return ONLY the rewritten story text, nothing else."""
 
+SURGICAL_USER = """You are doing sentence surgery on a children's story: a few
+sentences were flagged for stock "AI" phrasing or repetition. Rewrite ONLY the
+flagged sentences so they sound natural and human: keep the same meaning, plot and
+voice, keep roughly the same length, and describe emotion through concrete action
+instead of stock body language. Do NOT touch anything else. Do NOT add new
+sentences. Return ONLY a JSON object: {{"rewrites": [{{"id": <number>,
+"text": "<rewritten sentence>"}}, ...]}} with one entry for EVERY flagged id.
+
+Flagged sentences:
+{items}
+"""
+
 PROOFREAD_USER = """Proofread this story for mechanical errors ONLY: typos, wrong
 punctuation, inconsistent character names or details, broken dialogue formatting,
 punctuation outside dialogue tags, subject-verb agreement errors, tense shifts,
@@ -184,6 +206,10 @@ Character sheet (keep appearance and personality perfectly consistent):
 Chapter {number} of {total}: "{chapter_title}"
 Chapter summary: {chapter_summary}
 Previous chapter ended with: {prev_ending}
+
+PHRASES ALREADY USED IN EARLIER CHAPTERS - do not reuse them or any close
+variant, and do not describe the same body language twice:
+{banned}
 
 Write ONLY the text of this chapter (no chapter heading, no notes, no summary), in {language}.
 Target {target_words}+ words. At least a third of the chapter must be dialogue with distinct

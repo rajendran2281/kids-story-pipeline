@@ -76,9 +76,14 @@ def write_story(llm, researcher: search.Researcher, cfg: dict, date: _dt.date,
             "ending_beat": "..."})
     character = outline.get("protagonist", {})
 
-    # 4) Write chapters one by one, continuing from each previous beat
+    # 4) Write chapters one by one, continuing from each previous beat.
+    #    A rolling ban list feeds every stock phrase detected so far back
+    #    into the next chapter prompt, so the model cannot keep reaching
+    #    for the same "eyes sparkled / heart pounded" beats chapter after
+    #    chapter (the root cause of the structural warnings).
     chapter_texts, total = [], 0
     prev_ending = "(this is the first chapter)"
+    banned: list[str] = []
     for i, ch in enumerate(outline["chapters"], start=1):
         log.info("writing chapter %d/%d", i, len(outline["chapters"]))
         text = llm.chat(
@@ -88,7 +93,8 @@ def write_story(llm, researcher: search.Researcher, cfg: dict, date: _dt.date,
                 outline=_json_compact(outline), character=_json_compact(character),
                 number=i, total=len(outline["chapters"]), chapter_title=ch.get("title", ""),
                 chapter_summary=ch.get("summary", ""), prev_ending=prev_ending,
-                target_words=target, language=cfg["story"]["language"]),
+                target_words=target, language=cfg["story"]["language"],
+                banned="\n".join(f"- \"{b}\"" for b in banned) or "(none yet)"),
             temperature=0.85)
         if storage.word_count(text) < target - 120:  # expand short chapters once
             log.info("chapter %d short, expanding", i)
@@ -98,6 +104,13 @@ def write_story(llm, researcher: search.Researcher, cfg: dict, date: _dt.date,
                 prompts.EXPAND_USER.format(outline=_json_compact(outline), number=i,
                                           chapter_title=ch.get("title", ""), target_words=target),
                 temperature=0.8)
+        new_banned = [m for m in qa.tell_matches(text)
+                      if m.lower() not in [b.lower() for b in banned]]
+        if new_banned:
+            banned.extend(new_banned[:6])
+            banned = banned[-15:]     # keep the prompt compact
+            log.info("chapter %d: %d stock phrase(s) banned from later chapters",
+                     i, len(new_banned))
         chapter_texts.append(text)
         total += storage.word_count(text)
         prev_ending = text.strip().splitlines()[-1]
@@ -118,7 +131,8 @@ def write_story(llm, researcher: search.Researcher, cfg: dict, date: _dt.date,
                 chapter_summary="An extra scene that deepens the emotional core just before "
                                 "the resolution, consistent with everything written so far.",
                 prev_ending=prev_ending, target_words=target,
-                language=cfg["story"]["language"]),
+                language=cfg["story"]["language"],
+                banned="\n".join(f"- \"{b}\"" for b in banned) or "(none yet)"),
             temperature=0.85)
         story += "\n\n* * *\n\n" + extra
         prev_ending = extra.strip().splitlines()[-1]
