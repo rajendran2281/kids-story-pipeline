@@ -1,0 +1,8 @@
+# Append-only status logs: when two pipeline runs append different entries
+# to the same log, keep BOTH sides (union) instead of failing the
+# rebase/stash with a conflict. Without this, a concurrent push during a
+# run's "git pull --rebase --autostash" leaves unmerged files and kills
+# the commit step (exit 128) - observed 2026-12-28 on incidents.jsonl.
+data/status/incidents.jsonl merge=union
+data/status/rerun-log.jsonl merge=union
+data/status/call-log.jsonl merge=union
