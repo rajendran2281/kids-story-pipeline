@@ -1,0 +1,116 @@
+name: Quality Post-Mortem
+
+# Agent O's root-cause meeting with the writer (v1.33). Runs only when the
+# judge REFUSED the week (no story reached the publication bar): it analyzes
+# the week's scorecard numbers, writes postmortem-<week>.md, and updates
+# data/quality/FOCUS.md - the editorial focus the Writer injects into every
+# outline for the coming week. On normal weeks the guard skips in ~1 minute.
+# Sunday 13:13 IST is after the judge's Saturday run AND its Sunday 09:00 IST
+# backstop; the Monday 07:43 IST safety net still finds the same refused week
+# because the post-mortem works off the LATEST scorecard (ISO-flip safe).
+on:
+  schedule:
+    - cron: "43 7 * * 0"   # 13:13 IST Sunday (after judge + backstop)
+    - cron: "13 2 * * 1"   # 07:43 IST Monday (safety net; guard skips when done)
+  workflow_dispatch: {}
+
+permissions:
+  contents: write          # commit the post-mortem + FOCUS.md
+
+concurrency:
+  group: postmortem
+  cancel-in-progress: false
+
+jobs:
+  postmortem:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Skip if the week has a winner or was already analyzed
+        id: guard
+        run: |
+          LATEST=$(ls data/quality/week-*.json 2>/dev/null | sort | tail -1 || true)
+          if [ -z "$LATEST" ]; then
+            echo "no weekly scorecards yet; nothing to analyze"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif grep -q '"winner": "story' "$LATEST"; then
+            echo "the latest week has a winner - no post-mortem needed"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            WEEK=$(basename "$LATEST" .json); WEEK="${WEEK#week-}"
+            if [ -f "data/quality/postmortem-${WEEK}.md" ]; then
+              echo "week ${WEEK} already analyzed"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Install pipeline (core only)
+        if: steps.guard.outputs.skip != 'true'
+        run: pip install -r requirements-min.txt
+
+      - name: Cache the Ollama model (9 GB pull becomes seconds)
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.ollama/models
+          key: ollama-${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
+
+      - name: Set up Ollama with the local model
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          nohup ollama serve > /tmp/ollama.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:11434/api/tags >/dev/null && break || sleep 5; done
+          curl -sf http://localhost:11434/api/tags >/dev/null || { cat /tmp/ollama.log; exit 1; }
+          ollama pull "$OLLAMA_MODEL"
+
+      - name: Agent O root-cause meeting with the writer
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
+          QUALITY_WINNER_GATE: ${{ vars.QUALITY_WINNER_GATE }}
+        run: python run_agent.py postmortem
+
+      - name: Commit the post-mortem and the writer focus
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          git config user.name "story-pipeline-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/quality/ || true
+          if git diff --cached --quiet; then
+            echo "nothing new to commit"
+          else
+            git commit -m "agent-o: quality post-mortem + writer focus [skip ci]"
+            git push
+          fi
+
+      - name: Show the post-mortem
+        if: steps.guard.outputs.skip != 'true'
+        run: cat data/quality/postmortem-*.md 2>/dev/null || true
+
+      - name: Report the failure to Agent O (incident log)
+        if: failure()
+        run: |
+          set -u
+          REASON=$(grep -hiE "error|timeout|exception|failed|refused|reset|cancelled|traceback|space" data/logs/pipeline.log 2>/dev/null | tail -n 4 | tr '\n' ' ' | cut -c1-300)
+          [ -n "$REASON" ] || REASON="workflow failed before any pipeline log line matched"
+          python3 pipeline/status.py log --agent O --workflow "Quality Post-Mortem" \
+            --reason "$REASON" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true
+          git config user.name "story-pipeline-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/status/ || true
+          if ! git diff --cached --quiet; then
+            git pull --rebase --autostash || true
+            git commit -m "agent-o: incident logged for Quality Post-Mortem [skip ci]"
+            git push || true
+          fi

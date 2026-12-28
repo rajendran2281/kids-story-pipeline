@@ -1,0 +1,122 @@
+name: Sunday Status Call
+
+# Agent O's weekly call to the CEO (v1.37). Sunday 20:00 IST, once the
+# week's book package is built, the orchestrator rings Rajendran via the
+# FREE CallMeBot Telegram voice call (rings inside the Telegram app,
+# Tamil briefing spoken twice) and delivers the week's status: the
+# winning story's title, the judge score, the book status, the review
+# verdict (when it already exists) and the week's incidents. The GSM
+# real-phone-call API (CallMeBot paid plans) stays available as a
+# fallback: set repository variable CALL_TRANSPORT=gsm and provide
+# CALLMEBOT_PHONE. The Monday 07:30 IST trigger is a safety net: the
+# 36-hour idempotency window in pipeline/weeklycall.py skips it when
+# Sunday's call went out. The spoken text carries the book title
+# (private call) but it is never printed or committed; only a
+# title-free call log lands in the repo.
+# One-time setup (free Telegram call):
+#   1. Install Telegram on the phone, sign in.
+#   2. Telegram Settings > Privacy and Security > Calls > Everybody.
+#   3. In Telegram, send /start to @CallMeBot_txtbot and follow the
+#      activation: the bot replies with the APIKEY.
+#   4. Repo Settings > Secrets and variables:
+#      - secret CALLMEBOT_USER  = your Telegram @username
+#      - secret CALLMEBOT_APIKEY = the key from the bot
+#      (optional, paid GSM fallback: secret CALLMEBOT_PHONE = +91...,
+#       variable CALL_TRANSPORT = gsm)
+# Without the secrets the workflow skips politely in ~1 minute - the
+# factory keeps running.
+on:
+  schedule:
+    - cron: "30 14 * * 0"   # Sunday 20:00 IST (book built; verdict at 23:30 IST)
+    - cron: "0 2 * * 1"     # Monday 07:30 IST safety net (skips if Sunday called)
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (compose the briefing, do not place the call)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write          # commit the title-free call log
+
+concurrency:
+  group: weekly-call
+  cancel-in-progress: false
+
+jobs:
+  call:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Guard - call secrets present?
+        id: guard
+        env:
+          CALLMEBOT_USER: ${{ secrets.CALLMEBOT_USER }}
+          CALLMEBOT_PHONE: ${{ secrets.CALLMEBOT_PHONE }}
+          CALLMEBOT_APIKEY: ${{ secrets.CALLMEBOT_APIKEY }}
+        run: |
+          if [ -z "$CALLMEBOT_APIKEY" ] || { [ -z "$CALLMEBOT_USER" ] && [ -z "$CALLMEBOT_PHONE" ]; }; then
+            echo "Call secrets missing - call skipped. One-time setup (free Telegram call):"
+            echo "  1. Install Telegram and sign in"
+            echo "  2. Settings > Privacy and Security > Calls > Everybody"
+            echo "  3. Send /start to @CallMeBot_txtbot, follow activation, save the APIKEY"
+            echo "  4. Repo secrets: CALLMEBOT_USER = @your-username, CALLMEBOT_APIKEY = <key>"
+            echo "  (paid GSM fallback instead: CALLMEBOT_PHONE = +91..., CALLMEBOT_APIKEY, variable CALL_TRANSPORT = gsm)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Install pipeline (core only)
+        if: steps.guard.outputs.skip != 'true'
+        run: pip install -r requirements-min.txt
+
+      - name: Place the Tamil status call
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          CALL_TRANSPORT: ${{ vars.CALL_TRANSPORT || 'telegram' }}
+          CALLMEBOT_USER: ${{ secrets.CALLMEBOT_USER }}
+          CALLMEBOT_PHONE: ${{ secrets.CALLMEBOT_PHONE }}
+          CALLMEBOT_APIKEY: ${{ secrets.CALLMEBOT_APIKEY }}
+          STORY_KEY: ${{ secrets.STORY_KEY }}
+          CALL_TTS_VOICE: ${{ vars.CALL_TTS_VOICE }}
+          CALL_DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          CALL_FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
+        run: python3 -m pipeline.weeklycall
+
+      - name: Commit the call log
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          git config user.name "story-pipeline-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/status/ || true
+          if git diff --cached --quiet; then
+            echo "no call log to commit"
+          else
+            git commit -m "agent-o: weekly status call placed [skip ci]"
+            git pull --rebase --autostash || true
+            git push
+          fi
+
+      - name: Report the failure to Agent O (incident log)
+        if: failure()
+        run: |
+          set -u
+          REASON=$(grep -hiE "error|timeout|exception|failed|refused|reset|cancelled|traceback|space" data/logs/pipeline.log 2>/dev/null | tail -n 4 | tr '\n' ' ' | cut -c1-300)
+          [ -n "$REASON" ] || REASON="workflow failed before any pipeline log line matched"
+          python3 pipeline/status.py log --agent O --workflow "Sunday Status Call" \
+            --reason "$REASON" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true
+          git config user.name "story-pipeline-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/status/ || true
+          if ! git diff --cached --quiet; then
+            git pull --rebase --autostash || true
+            git commit -m "agent-o: incident logged for Sunday Status Call [skip ci]"
+            git push || true
+          fi
