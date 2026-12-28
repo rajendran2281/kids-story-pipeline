@@ -9,6 +9,7 @@ import json
 import shutil
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ from pipeline import judge as judge_mod
 from pipeline import producer as producer_mod
 from pipeline import storage
 from pipeline import bundler, writer
+from pipeline import status
 from pipeline import qa
 from pipeline.llm import LLM
 
@@ -30,9 +32,11 @@ class FakeLLM(LLM):
         super().__init__(cfg)
         self.calls = 0
         self.n = 0  # global paragraph counter: keeps fake prose non-repetitive
+        self.user_prompts = []  # v1.33: lets tests verify prompt injection
 
     def chat(self, system, user, temperature=None, json_mode=False):
         self.calls += 1
+        self.user_prompts.append(user)
         if "failed these quality gates" in user:
             # title gate rejected the (reused) fake title: return a unique one
             self.title_fixes = getattr(self, "title_fixes", 0) + 1
@@ -245,6 +249,201 @@ def test_agent_o(tmp: Path) -> None:
     print("agent O: incident log + rulebook + morning meeting + once-only restart OK")
 
 
+def test_quality_loop(tmp: Path) -> None:
+    """v1.33 quality loop: refused week -> scorecard numbers -> Agent O's
+    post-mortem -> writer FOCUS.md -> the focus is injected into the next
+    outline -> the morning meeting reports the whole thing."""
+    from pipeline import postmortem as pm_mod
+    from pipeline import quality as quality_mod
+
+    class LowJudge(FakeLLM):
+        def chat(self, system, user, temperature=None, json_mode=False):
+            if "Score this story" in user:
+                import json
+                return json.dumps({"scores": {k: 6 for k in judge_mod.CRITERIA},
+                                   "total": 60, "one_line_verdict": "meh"})
+            if "root-cause meeting" in system:
+                return ("## Root cause\nDialogue and emotional resonance stayed "
+                        "flat at 6/10 across every story and every criterion; "
+                        "the week never approached the bar.\n\n"
+                        "## Focus rules for next week\n"
+                        "- Vary dialogue rhythm; let short lines carry emotion.\n"
+                        "- Give every scene one concrete sensory detail.\n"
+                        "- Chapter titles stay vivid and specific.\n")
+            return super().chat(system, user, temperature, json_mode)
+
+    with patch.dict("os.environ", {"PIPELINE_DATA_DIR": str(tmp),
+                                   "IMAGES_ENABLED": "false",
+                                   "STORY_KEY": "unit-test-key"}):
+        cfg = config_mod.load_config()
+        for k in ("stories", "winners", "books"):
+            cfg["paths"][k] = tmp / k
+        config_mod.ensure_dirs(cfg)
+        llm = LowJudge(cfg)
+
+        # 1) a refused week saves a NUMBERS-ONLY scorecard (title-free)
+        (tmp / "stories").mkdir(exist_ok=True)
+        for d in (21, 22):
+            (tmp / "stories" / f"story-2026-12-{d}.md").write_text(
+                f"Title: Weak {d}\nDate: 2026-12-{d}\nReading age: 9-12\n"
+                "Publishable: yes\n\n---\n\n"
+                + '"Hi," Maya said.\n\nThey worked all night. ' * 400,
+                encoding="utf-8")
+        j = judge_mod.judge_week(llm, cfg, dt.date(2026, 12, 26))
+        assert "skipped" in j and "publication bar" in j["skipped"], j
+        card = quality_mod.latest_scorecard()
+        assert card and card["week"] == "2026-W52" and card["winner"] is None, card
+        raw = (tmp / "quality" / "week-2026-W52.json").read_text(encoding="utf-8")
+        assert "Weak 21" not in raw and "title" not in raw.lower(), \
+            "the scorecard must be numbers + story IDs only"
+
+        # 2) Agent O's post-mortem: analysis + focus rules for the writer
+        pm = pm_mod.run_postmortem(llm)
+        assert pm.get("week") == "2026-W52", pm
+        focus = quality_mod.focus_text()
+        assert "sensory detail" in focus, focus
+        assert "title" not in focus.lower(), \
+            "the scrub must keep story-title lines away from the writer focus"
+        pm_md = (tmp / "quality" / "postmortem-2026-W52.md").read_text(encoding="utf-8")
+        assert "Root cause" in pm_md and "6/10" in pm_md
+        pm2 = pm_mod.run_postmortem(llm)
+        assert pm2.get("skipped"), "post-mortem must be idempotent per week"
+
+        # 3) the writer applies the focus in its next outline prompt
+        w = writer.write_story(llm, None, cfg, dt.date(2026, 12, 28))
+        assert "skipped" not in w, w
+        outline_prompt = next(p for p in llm.user_prompts
+                               if "Create an ORIGINAL contemporary story outline" in p)
+        assert "EDITORIAL FOCUS" in outline_prompt, "focus was not injected"
+        assert "sensory detail" in outline_prompt
+
+        # 4) the morning meeting's quality watch reports the refused week
+        rp = tmp / "runs.json"
+        rp.write_text("[]", encoding="utf-8")
+        md, _ = status.render_meeting(rp, status_dir=tmp / "status",
+                                      today=dt.date(2026, 12, 27))
+        assert "Quality watch" in md and "REFUSED" in md, md
+        assert "weak criteria" in md and "post-mortem done" in md, md
+        print("quality loop: refused week -> scorecard -> post-mortem -> "
+              "writer focus -> meeting report OK")
+
+
+def test_weekly_call(tmp: Path) -> None:
+    """v1.37 Sunday call: scorecard + book + verdict -> a compact Tamil
+    briefing (<=250 chars, free Telegram call cap) -> the CallMeBot
+    Telegram + GSM URLs -> a title-free call log -> the 36-hour
+    idempotency window. No network: _http_get is patched."""
+    from pipeline import weeklycall as wc
+
+    with patch.dict("os.environ", {"PIPELINE_DATA_DIR": str(tmp),
+                                   "IMAGES_ENABLED": "false",
+                                   "STORY_KEY": ""}):
+        cfg = config_mod.load_config()
+        for k in ("stories", "winners", "books"):
+            cfg["paths"][k] = tmp / k
+        config_mod.ensure_dirs(cfg)
+
+        # 1) the week's records: winner + built book + zero incidents
+        (tmp / "quality").mkdir(exist_ok=True)
+        (tmp / "quality" / "week-2026-W52.json").write_text(json.dumps({
+            "week": "2026-W52", "winner": "story-2026-12-25", "gate": 72,
+            "scored": 5, "quarantined": 0,
+            "stories": [{"date": "2026-12-25", "total": 80, "scores": {}}]}),
+            encoding="utf-8")
+        (tmp / "stories" / "story-2026-12-25.md").write_text(
+            "Title: The Robot Friend\nWords: 4200\nDate: 2026-12-25\n"
+            "Reading age: 9-12\nPublishable: yes\n\n---\n\n"
+            + '"Hi," Maya said. ' * 300, encoding="utf-8")
+        (tmp / "winners" / "winner-2026-W52.md").write_text(
+            "## Winner\n\n**Winner: story-2026-12-25**\n", encoding="utf-8")
+        book = tmp / "books" / "book-2026-W52"
+        book.mkdir(parents=True)
+        (book / "COMPLIANCE.md").write_text(
+            "## KDP compliance checklist\n\n| Check | Result | Detail |\n"
+            "| --- | --- | --- |\n| min length | PASS | 4200 words |\n",
+            encoding="utf-8")
+        (tmp / "status").mkdir(exist_ok=True)
+        (tmp / "status" / "incidents.jsonl").write_text("", encoding="utf-8")
+
+        sunday = dt.date(2026, 12, 27)
+        st = wc.week_status(cfg, sunday)
+        assert st["outcome"] == "winner-book" and st["best"] == 80, st
+        assert st["title"] == "The Robot Friend", st
+        script = wc.build_script(st)
+        assert "The Robot Friend" in script and "80" in script, script
+        assert "அக்ஷரா பேசுறேன்" in script and "ரிப்போர்ட்" in script, \
+            "the briefing must sound like a casual chat, not a formal read-out"
+        assert len(script) <= wc.MAX_CHARS, len(script)
+
+        # 2) the review verdict (Monday backstop case) reaches the briefing
+        (book / "REVIEW-VERDICT.md").write_text(
+            "Verdict: **PASS**", encoding="utf-8")
+        st = wc.week_status(cfg, dt.date(2026, 12, 28))
+        assert st["verdict"] == "PASS", st
+        assert "ரிவியூவும் பாஸ்" in wc.build_script(st)
+
+        # 3) send_call: Telegram (free, default) + GSM URLs carry the
+        #    script + Tamil voice; the response body is dropped
+        seen = []
+        def fake_get(url, timeout=30):
+            seen.append(url)
+            return 200
+        orig_get = wc._http_get
+        wc._http_get = fake_get
+        try:
+            rs = wc.send_call(script, transport="telegram", user="@boss",
+                              apikey="key123", voice="ta-IN-Standard-A")
+            rs += wc.send_call(script, transport="gsm",
+                               phone="+919999999999", apikey="key123",
+                               voice="ta-IN-Standard-A")
+            rs += wc.send_call(script)   # no creds -> graceful skip
+        finally:
+            wc._http_get = orig_get
+        assert len([r for r in rs if r["ok"]]) == 2, rs
+        assert all("transport" in r and "HTTP 200" in r["detail"] for r in rs[:2]), rs
+        assert seen[0].startswith(wc.TELEGRAM_ENDPOINT), seen
+        assert urllib.parse.quote_plus(script) in seen[0], "script not sent"
+        assert "rpt=2" in seen[0], "the briefing must be spoken twice"
+        assert "user=%40boss" in seen[0], seen[0]
+        assert seen[1].startswith(wc.CALL_ENDPOINT) \
+            and "%2B919999999999" in seen[1], seen
+        assert rs[-1]["ok"] is False, "no-credentials must not raise"
+
+        # 4) the call log is TITLE-FREE and the 36h window blocks a re-call
+        wc.log_call(st, True, len(script), transport="telegram+gsm")
+        raw = (tmp / "status" / "call-log.jsonl").read_text(encoding="utf-8")
+        assert "Robot Friend" not in raw, "the call log must stay title-free"
+        assert '"outcome": "winner-book"' in raw
+        assert '"transport": "telegram+gsm"' in raw
+        assert wc._last_call_age_hours() is not None
+        assert wc._last_call_age_hours() < wc.SKIP_WINDOW_HOURS
+        wc.log_call(st, False, len(script))
+        assert wc._last_call_age_hours() < wc.SKIP_WINDOW_HOURS, \
+            "the retry window must key on the last SUCCESSFUL call"
+
+        # 5) a refused week: no title, the quality-loop message instead
+        (tmp / "quality" / "week-2026-W53.json").write_text(json.dumps({
+            "week": "2026-W53", "winner": None, "gate": 72,
+            "scored": 5, "quarantined": 0,
+            "stories": [{"date": "2027-01-01", "total": 60, "scores": {}}]}),
+            encoding="utf-8")
+        st2 = wc.week_status(cfg, dt.date(2027, 1, 3))
+        assert st2["outcome"] == "refused" and st2["best"] == 60, st2
+        s2 = wc.build_script(st2)
+        assert "Robot Friend" not in s2 and "60" in s2, s2
+        assert "அக்ஷரா பேசுறேன்" in s2 and "ஒரு கதையும்" in s2 \
+            and "கவலை வேண்டாம்" in s2 and "பாத்துட்டேன்" in s2, \
+            "the refusal must be explained as a casual chat"
+        assert len(s2) <= wc.MAX_CHARS, len(s2)
+
+        # 6) a long title is truncated so the script stays under the cap
+        st["title"] = "T" * 60
+        s3 = wc.build_script(st)
+        assert len(s3) <= wc.MAX_CHARS, len(s3)
+        print("weekly call: Telegram/GSM transports + compact Tamil "
+              "briefings + title-free log + 36h window OK")
+
+
 def main() -> int:
     gates_tmp = Path(tempfile.mkdtemp(prefix="pipeline-gates-"))
     test_quality_gates(gates_tmp)
@@ -252,6 +451,12 @@ def main() -> int:
     agent_o_tmp = Path(tempfile.mkdtemp(prefix="pipeline-agent-o-"))
     test_agent_o(agent_o_tmp)
     shutil.rmtree(agent_o_tmp, ignore_errors=True)
+    quality_tmp = Path(tempfile.mkdtemp(prefix="pipeline-quality-"))
+    test_quality_loop(quality_tmp)
+    shutil.rmtree(quality_tmp, ignore_errors=True)
+    call_tmp = Path(tempfile.mkdtemp(prefix="pipeline-call-"))
+    test_weekly_call(call_tmp)
+    shutil.rmtree(call_tmp, ignore_errors=True)
     tmp = Path(tempfile.mkdtemp(prefix="pipeline-e2e-"))
     print(f"workspace: {tmp}")
     with patch.dict("os.environ", {"PIPELINE_DATA_DIR": str(tmp),
@@ -275,8 +480,7 @@ def main() -> int:
             ww = writer.write_story(llm, None, cfg, dt.date(2026, 12, d))
             assert "skipped" not in ww
         stories = list(cfg["paths"]["stories"].glob("story-*.md"))
-        assert len(stories) == 5, f"expected 5 stories, got {len(stories)}"
-        # Encryption at rest: files on disk carry the header and no plaintext
+        assert len(stories) == 5, f"expected 5 stories, got {len(stories)}"        # Encryption at rest: files on disk carry the header and no plaintext
         raw = stories[0].read_text(encoding="utf-8")
         assert raw.startswith("-----PIPELINE-ENCRYPTED-v1-----"), \
             "story archive must be encrypted at rest when STORY_KEY is set"
@@ -288,6 +492,14 @@ def main() -> int:
         j = judge_mod.judge_week(llm, cfg, dt.date(2026, 12, 26))
         assert "skipped" not in j, j
         print(f"judge: winner {j['winner']} ({j['total']}/100) -> {j['record']}")
+        # v1.33: winner weeks also record the numbers scorecard; and the
+        # post-mortem correctly skips (nothing to fix)
+        from pipeline import postmortem as _pm, quality as _q
+        card = _q.latest_scorecard()
+        assert card and card["winner"] == j["winner"], card
+        assert "title" not in json.dumps(card).lower(), "scorecard must be title-free"
+        pm = _pm.run_postmortem(llm)
+        assert pm.get("skipped") and "winner" in pm["skipped"], pm
         # winner record is encrypted at rest (judge notes could leak plot
         # details); read it back through the decrypting reader
         wfile = cfg["paths"]["winners"] / j["record"]
