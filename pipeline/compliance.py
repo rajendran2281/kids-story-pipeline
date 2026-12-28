@@ -34,7 +34,7 @@ def run_checks(story_text: str, metadata: dict, package: dict) -> list[dict]:
 
     fr = FRANCHISE.search(story_text)
     checks.append(_("originality", not fr,
-                    "no franchise characters" if not fr else f"franchise mention: {fr.group(0)}"))
+                    "no franchise characters" if not fr else "contains a franchise name"))
 
     checks.append(_("AI disclosure notice", package.get("ai_notice", False),
                     "copyright page carries the AI-generated content notice"))

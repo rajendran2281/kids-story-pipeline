@@ -73,9 +73,12 @@ def title_gates(title: str, cfg: dict, ref=None) -> list[dict]:
     original. A failing title is regenerated before the story is written."""
     raw = (title or "").strip().strip('"\'').strip()
     words = re.findall(r"[\w'-]+", raw)
+    # NOTE: gate details are logged in the PUBLIC Actions log of a public
+    # repo, so they must never quote the proposed title itself (KDP
+    # web-safety: the title is sealed inside the encrypted story file).
     checks = [
         compliance._("title length (3-8 words)", 3 <= len(words) <= 8,
-                     f"'{raw}' has {len(words)} words"),
+                     f"proposed title has {len(words)} words"),
     ]
     generic = [p for p in GENERIC_TITLES if re.search(p, raw, re.I)]
     checks.append(compliance._("title is specific, not generic",
@@ -84,7 +87,7 @@ def title_gates(title: str, cfg: dict, ref=None) -> list[dict]:
     fr = compliance.FRANCHISE.search(raw)
     checks.append(compliance._("title originality (no franchise names)",
                                not fr,
-                               "clean" if not fr else f"franchise: {fr.group(0)}"))
+                               "clean" if not fr else "contains a franchise name"))
     shouty = bool(TITLE_EMOJI.search(raw)) or raw.isupper() or raw == raw.lower()
     checks.append(compliance._(
         "title formatting (no emoji, proper capitalisation, no !!! clutter)",
@@ -117,7 +120,7 @@ def deterministic_checks(text: str, cfg: dict) -> list[dict]:
                                "clean" if not banned else f"hit: {banned}"))
     fr = compliance.FRANCHISE.search(text)
     checks.append(compliance._("originality", not fr,
-                               "clean" if not fr else f"franchise: {fr.group(0)}"))
+                               "clean" if not fr else "contains a franchise name"))
     cliche_hits = [c for c in CLICHES if re.search(c, text, re.I)]
     checks.append(compliance._("cliche scan", len(cliche_hits) == 0,
                                "clean" if not cliche_hits else f"cliches: {cliche_hits}"))

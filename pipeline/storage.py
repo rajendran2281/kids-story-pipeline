@@ -139,10 +139,27 @@ def recent_themes(stories_dir: Path, days: int = 10, ref: _dt.date | None = None
 
 
 def save_winner(winners_dir: Path, ref: _dt.date, content: str) -> Path:
+    """Save the weekly winner record. Encrypted at rest when STORY_KEY is set:
+    the record carries the judge's notes about the stories (plot hints, maybe
+    titles), so it must be as unreadable on the public web as the stories."""
     iso_year, week, _ = ref.isocalendar()
     path = winners_dir / f"winner-{iso_year}-W{week:02d}.md"
+    key = story_key()
+    if key:
+        content = encrypt_text(content, key)
     path.write_text(content, encoding="utf-8")
     return path
+
+
+def load_winner_text(path: Path) -> str:
+    """Read a winner record, decrypting transparently when it is encrypted."""
+    blob = path.read_text(encoding="utf-8")
+    if blob.startswith(_ENC_HEADER):
+        key = story_key()
+        if not key:
+            raise ValueError(f"{path.name} is encrypted but STORY_KEY is not set")
+        return decrypt_text(blob, key)
+    return blob
 
 
 def latest_winner(winners_dir: Path) -> Path | None:

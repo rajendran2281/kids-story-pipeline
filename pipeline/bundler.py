@@ -30,7 +30,7 @@ def bundle_month(cfg: dict, ref: _dt.date, min_stories: int = 2) -> dict:
     picks = []
     seen = set()
     for wrec in sorted(paths["winners"].glob("winner-*.md")):
-        text = wrec.read_text(encoding="utf-8")
+        text = storage.load_winner_text(wrec)  # encrypted at rest
         m = re.search(r"story-(\d{4}-\d{2}-\d{2})", text)
         if not m or m.group(1) in seen:
             continue

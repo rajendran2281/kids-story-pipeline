@@ -24,14 +24,14 @@ def load_config(config_path: str | None = None) -> dict:
         "model": env.get("OLLAMA_MODEL", cfg.get("ollama", {}).get("model", "llama3.1:8b")),
         "temperature": cfg.get("ollama", {}).get("temperature", 0.8),
         "max_tokens": cfg.get("ollama", {}).get("max_tokens", 4096),
-        # Per-request timeout. Large CPU models (qwen2.5:14b) can take more
-        # than 10 minutes for a single long call (outline with a big prompt).
+        # Per-request timeout. Large CPU models (qwen2.5:14b) are slow: the
+        # editor's full-story rewrite needs up to 60 minutes on the runner.
         "timeout": int(env.get("OLLAMA_TIMEOUT",
-                               cfg.get("ollama", {}).get("timeout", 1800))),
+                               cfg.get("ollama", {}).get("timeout", 3600))),
         # Context window: writer prompts (rules + outline + chapter text)
         # exceed Ollama's small 2k default, which silently truncates them.
         "num_ctx": int(env.get("OLLAMA_NUM_CTX",
-                                cfg.get("ollama", {}).get("num_ctx", 8192))),
+                                cfg.get("ollama", {}).get("num_ctx", 12288))),
     }
     cfg["search"] = {
         "provider": env.get("SEARCH_PROVIDER", cfg.get("search", {}).get("provider", "auto")),
@@ -57,14 +57,18 @@ def load_config(config_path: str | None = None) -> dict:
         "chapters": int(story.get("chapters", 6)),
         "chapter_target_words": int(story.get("chapter_target_words", 420)),
         "language": story.get("language", "English"),
-        "author": env.get("BOOK_AUTHOR", story.get("author", "Jayalakshmi B")),
-        "author_bio": story.get("author_bio", "Jayalakshmi B is a storyteller who writes warm, fast-moving contemporary adventures for curious kids aged 9-12. Her stories put children at the center of today's world, solving real problems with courage, friendship and cleverness."),
-        "dedication": story.get("dedication", "For every child who looks up and asks why - this story is for you."),
+        "author": env.get("BOOK_AUTHOR", story.get("author", "Rajendran Subramaniam")),
+        "author_bio": story.get("author_bio", ""),
+        "dedication": story.get("dedication", ""),
     }
     quality = cfg.get("quality", {})
+    # `or` pattern: an unset workflow variable arrives as an EMPTY string,
+    # which int('') would crash on. Empty means "use config.yaml / default".
     cfg["quality"] = {
-        "story_gate": int(env.get("QUALITY_STORY_GATE", quality.get("story_gate", 75))),
-        "winner_gate": int(env.get("QUALITY_WINNER_GATE", quality.get("winner_gate", 72))),
+        "story_gate": int(env.get("QUALITY_STORY_GATE")
+                          or quality.get("story_gate", 75)),
+        "winner_gate": int(env.get("QUALITY_WINNER_GATE")
+                           or quality.get("winner_gate", 72)),
         "max_revisions": int(quality.get("max_revisions", 2)),
     }
     paths = cfg.get("paths", {})

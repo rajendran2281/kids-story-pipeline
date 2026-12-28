@@ -26,8 +26,8 @@ def produce_book(llm, cfg: dict, ref: _dt.date) -> dict:
     book_dir = paths["books"] / f"book-{iso_year}-W{week:02d}"
     book_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1) Locate the winning story from the winner record
-    record = winner.read_text(encoding="utf-8")
+    # 1) Locate the winning story from the winner record (encrypted at rest)
+    record = storage.load_winner_text(winner)
     m = re.search(r"story-(\d{4}-\d{2}-\d{2})", record)
     if not m:
         return {"skipped": f"winner record {winner.name} has no story reference"}
@@ -267,3 +267,82 @@ def _e(s: str) -> str:
 def _slug(s: str) -> str:
     import re
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:60]
+
+
+def review_book(llm, cfg: dict, ref: _dt.date) -> dict:
+    """Agent O's own review of the latest finished book, run on Sunday night
+    BEFORE the CEO's manual review. Verifies the production records and
+    re-scores the shipped content, then writes a title-free REVIEW-VERDICT.md
+    next to the book (public-repo safe). The proofread pass is mechanical-
+    only, so the winner story text is exactly what shipped inside the EPUB;
+    the EPUB/cover binaries live only inside the sealed artifact, so package
+    presence is verified through COMPLIANCE.md, which was computed on the
+    real package at production time."""
+    from . import qa  # local import: qa does not import producer (no cycle)
+    paths = cfg["paths"]
+    books = sorted(p for p in paths["books"].glob("book-*") if p.is_dir())
+    if not books:
+        return {"skipped": "no book packages found; nothing to review"}
+    book_dir = books[-1]
+    verdict_path = book_dir / "REVIEW-VERDICT.md"
+    if verdict_path.exists():
+        return {"skipped": f"{book_dir.name} already carries a review verdict"}
+
+    # 1) Locate the story that shipped in this book (the book dir carries its
+    #    own year-week, so a Monday-morning backstop still finds the winner)
+    m = re.search(r"book-(\d{4})-W(\d{2})", book_dir.name)
+    if not m:
+        return {"skipped": f"unrecognised book dir name: {book_dir.name}"}
+    winner = paths["winners"] / f"winner-{m.group(1)}-W{m.group(2)}.md"
+    if not winner.exists():
+        return {"skipped": f"no winner record for {book_dir.name}"}
+    record = storage.load_winner_text(winner)
+    m = re.search(r"story-(\d{4}-\d{2}-\d{2})", record)
+    if not m:
+        return {"skipped": "winner record has no story reference"}
+    story = storage.parse_story(paths["stories"] / f"story-{m.group(1)}.md")
+    meta, body = story["metadata"], story["body"]
+
+    # 2) Production records verification (deterministic)
+    reasons = []
+    compliance_md = book_dir / "COMPLIANCE.md"
+    compliance_all = False
+    if compliance_md.exists():
+        fails = compliance_md.read_text(encoding="utf-8").count("| FAIL")
+        compliance_all = fails == 0
+        if fails:
+            reasons.append(f"compliance checklist has {fails} failing item(s)")
+    else:
+        reasons.append("COMPLIANCE.md missing (was the book produced?)")
+
+    # 3) Content re-verification: structural gates + a fresh rubric score
+    det = qa.deterministic_checks(body, cfg)
+    det_failed = [c["check"] for c in det if not c["pass"]]
+    if det_failed:
+        reasons.append(f"content gates failed: {det_failed}")
+    scorecard = qa.critique(llm, meta, body)
+    gate = cfg["quality"]["winner_gate"]
+    if scorecard["total"] < gate:
+        reasons.append(f"content score {scorecard['total']}/100 is below the "
+                       f"winner gate {gate}")
+
+    verdict = "PASS" if not reasons else "FAIL"
+    lines = [f"# Review verdict - {book_dir.name}", "",
+             f"Reviewer: Agent O (orchestrator), {ref.isoformat()}",
+             f"Verdict: **{verdict}**", "",
+             f"Content score: {scorecard['total']}/100 (winner gate {gate})",
+             f"Production records: compliance "
+             f"{'all PASS' if compliance_all else 'FAILING items'}", 
+             f"Content gates: {'all pass' if not det_failed else det_failed}", ""]
+    if reasons:
+        lines += ["Reasons:", ""]
+        lines += [f"- {r}" for r in reasons]
+        lines.append("")
+    lines.append("This is the orchestrator's own review. The CEO's manual EPUB "
+                 "review is still required before upload (KDP upload is "
+                 "human-only by design).")
+    verdict_path.write_text("\n".join(lines), encoding="utf-8")
+    log.info("review verdict for %s: %s (%s/100)", book_dir.name, verdict,
+             scorecard["total"])
+    return {"book_dir": str(book_dir), "verdict": verdict,
+            "total": scorecard["total"], "reasons": reasons}

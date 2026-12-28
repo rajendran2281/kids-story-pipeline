@@ -24,7 +24,7 @@ def _good_title(llm, title: str, cfg: dict, date) -> str:
         log.info("title gate rejected the proposed title: %s", problems)
         title = llm.chat(system, prompts.TITLE_FIX_USER.format(
             bad_title=title, problems=problems)).strip().strip('"\'').strip()
-    log.warning("keeping best-attempt title after 3 tries: %s", title)
+    log.warning("keeping best-attempt title after 3 tries")
     return title
 
 
@@ -124,7 +124,9 @@ def write_story(llm, researcher: search.Researcher, cfg: dict, date: _dt.date,
     det = qa.deterministic_checks(story, cfg)
     failed = [c for c in det if not c["pass"]]
     if failed:
-        log.warning("structural issues: %s - requesting editor revision", failed)
+        # check NAMES only in the public Actions log; details stay private
+        log.warning("structural issues: %s - requesting editor revision",
+                     [c["check"] for c in failed])
     story, scorecard = qa.revise_loop(llm, cfg,
                                       {"title": outline.get("title", ""),
                                        "theme": outline.get("theme", ""),
