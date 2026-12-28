@@ -7,6 +7,9 @@ on:
   schedule:
     - cron: "30 3 * * 6"   # 09:00 IST Saturday (primary)
     - cron: "43 8 * * 6"   # 14:13 IST Saturday (retry)
+    - cron: "30 3 * * 0"   # 09:00 IST Sunday (backstop: if Saturday's runs
+                           #  were dropped, judge the same Mon-Fri stories -
+                           #  ISO week runs Mon-Sun, so Sunday still sees week)
   workflow_dispatch: {}
 
 permissions:
@@ -19,7 +22,7 @@ concurrency:
 jobs:
   judge:
     runs-on: ubuntu-latest
-    timeout-minutes: 300   # five full-story critique calls can be slow on large models
+    timeout-minutes: 350   # five full-story critique calls can be slow on large models
     steps:
       - uses: actions/checkout@v4
 
@@ -41,6 +44,13 @@ jobs:
         if: steps.guard.outputs.skip != 'true'
         run: pip install -r requirements-min.txt
 
+      - name: Cache the Ollama model (9 GB pull becomes seconds)
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.ollama/models
+          key: ollama-${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
+
       - name: Set up Ollama with the local model
         if: steps.guard.outputs.skip != 'true'
         env:
@@ -57,6 +67,9 @@ jobs:
         env:
           OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
           STORY_KEY: ${{ secrets.STORY_KEY }}
+          # optional quality tuning without file edits (repo Variables tab)
+          QUALITY_STORY_GATE: ${{ vars.QUALITY_STORY_GATE }}
+          QUALITY_WINNER_GATE: ${{ vars.QUALITY_WINNER_GATE }}
         run: |
           if [ -z "$STORY_KEY" ]; then
             echo "ERROR: STORY_KEY secret is missing; the judge cannot read the"
@@ -81,3 +94,21 @@ jobs:
       - name: Show the ranking
         if: steps.guard.outputs.skip != 'true'
         run: cat data/winners/winner-*.md || true
+
+      - name: Report the failure to Agent O (incident log)
+        if: failure()
+        run: |
+          set -u
+          REASON=$(grep -hiE "error|timeout|exception|failed|refused|reset|cancelled|traceback|space" data/logs/pipeline.log 2>/dev/null | tail -n 4 | tr '\n' ' ' | cut -c1-300)
+          [ -n "$REASON" ] || REASON="workflow failed before any pipeline log line matched"
+          python3 pipeline/status.py log --agent J --workflow "Weekly Story Judge" \
+            --reason "$REASON" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true
+          git config user.name "story-pipeline-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/status/ || true
+          if ! git diff --cached --quiet; then
+            git pull --rebase --autostash || true
+            git commit -m "agent-o: incident logged for Weekly Story Judge [skip ci]"
+            git push || true
+          fi

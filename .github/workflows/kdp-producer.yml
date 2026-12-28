@@ -7,6 +7,9 @@ on:
   schedule:
     - cron: "30 3 * * 0"   # 09:00 IST Sunday (primary)
     - cron: "43 8 * * 0"   # 14:13 IST Sunday (retry)
+    - cron: "43 14 * * 0"  # 20:13 IST Sunday (backstop: still the same ISO
+                           #  week, so the winner record matches; must NOT be
+                           #  Monday - the ISO week flips at midnight)
   workflow_dispatch: {}
 
 permissions:
@@ -51,6 +54,20 @@ jobs:
           pip install -r requirements-min.txt
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install diffusers transformers accelerate safetensors Pillow
+
+      - name: Cache the Ollama model (9 GB pull becomes seconds)
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.ollama/models
+          key: ollama-${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
+
+      - name: Cache the image models (sd-turbo download skipped after first run)
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ vars.SD_MODEL_ID || 'stabilityai/sd-turbo' }}
 
       - name: Set up Ollama with the local model
         if: steps.guard.outputs.skip != 'true'
@@ -113,3 +130,21 @@ jobs:
       - name: Show compliance results
         if: steps.guard.outputs.skip != 'true'
         run: cat data/books/book-*/COMPLIANCE.md || true
+
+      - name: Report the failure to Agent O (incident log)
+        if: failure()
+        run: |
+          set -u
+          REASON=$(grep -hiE "error|timeout|exception|failed|refused|reset|cancelled|traceback|space" data/logs/pipeline.log 2>/dev/null | tail -n 4 | tr '\n' ' ' | cut -c1-300)
+          [ -n "$REASON" ] || REASON="workflow failed before any pipeline log line matched"
+          python3 pipeline/status.py log --agent P --workflow "KDP Book Producer" \
+            --reason "$REASON" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true
+          git config user.name "story-pipeline-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/status/ || true
+          if ! git diff --cached --quiet; then
+            git pull --rebase --autostash || true
+            git commit -m "agent-o: incident logged for KDP Book Producer [skip ci]"
+            git push || true
+          fi

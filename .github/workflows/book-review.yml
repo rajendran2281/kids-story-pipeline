@@ -1,0 +1,115 @@
+name: Sunday Book Review
+
+# Agent O's own review of the final book, before the CEO's manual review.
+# Runs Sunday night (after the producer and its 20:13 IST backstop had their
+# chance) and again Monday morning as a safety net; the review works off the
+# LATEST book dir, so a Monday run still finds Sunday's book. It re-verifies
+# the production records and re-scores the shipped content, then commits a
+# title-free REVIEW-VERDICT.md. PASS -> the CEO does the manual EPUB review
+# and uploads; FAIL -> the CEO sees exactly why, before wasting an evening.
+on:
+  schedule:
+    - cron: "30 18 * * 0"   # 23:30 IST Sunday (after producer + backstop)
+    - cron: "13 1 * * 1"    # 07:13 IST Monday (safety net; verdict guard skips)
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: review
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Skip if there is nothing (new) to review
+        id: guard
+        run: |
+          BOOK=$(ls -d data/books/book-*/ 2>/dev/null | tail -1 || true)
+          if [ -z "$BOOK" ]; then
+            echo "no book packages yet; nothing to review"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [ -f "${BOOK}REVIEW-VERDICT.md" ]; then
+            echo "${BOOK} already carries a review verdict; nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Install pipeline (core only)
+        if: steps.guard.outputs.skip != 'true'
+        run: pip install -r requirements-min.txt
+
+      - name: Cache the Ollama model (9 GB pull becomes seconds)
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.ollama/models
+          key: ollama-${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
+
+      - name: Set up Ollama with the local model
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          nohup ollama serve > /tmp/ollama.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:11434/api/tags >/dev/null && break || sleep 5; done
+          curl -sf http://localhost:11434/api/tags >/dev/null || { cat /tmp/ollama.log; exit 1; }
+          ollama pull "$OLLAMA_MODEL"
+
+      - name: Agent O reviews the final book
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
+          STORY_KEY: ${{ secrets.STORY_KEY }}
+          QUALITY_WINNER_GATE: ${{ vars.QUALITY_WINNER_GATE }}
+        run: |
+          if [ -z "$STORY_KEY" ]; then
+            echo "ERROR: STORY_KEY secret is missing; the archive cannot be decrypted."
+            exit 1
+          fi
+          python run_agent.py review
+
+      - name: Commit the review verdict
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          git config user.name "story-pipeline-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add data/books/*/REVIEW-VERDICT.md 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "no verdict to commit"
+          else
+            git commit -m "review: week $(date -u +%V) orchestrator verdict"
+            git push
+          fi
+
+      - name: Show the verdict
+        if: steps.guard.outputs.skip != 'true'
+        run: cat data/books/book-*/REVIEW-VERDICT.md 2>/dev/null || true
+
+      - name: Report the failure to Agent O (incident log)
+        if: failure()
+        run: |
+          set -u
+          REASON=$(grep -hiE "error|timeout|exception|failed|refused|reset|cancelled|traceback|space" data/logs/pipeline.log 2>/dev/null | tail -n 4 | tr '\n' ' ' | cut -c1-300)
+          [ -n "$REASON" ] || REASON="workflow failed before any pipeline log line matched"
+          python3 pipeline/status.py log --agent O --workflow "Sunday Book Review" \
+            --reason "$REASON" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true
+          git config user.name "story-pipeline-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/status/ || true
+          if ! git diff --cached --quiet; then
+            git pull --rebase --autostash || true
+            git commit -m "agent-o: incident logged for Sunday Book Review [skip ci]"
+            git push || true
+          fi

@@ -10,7 +10,9 @@ on:
     - cron: "30 3 * * 1-5"   # 09:00 IST (primary)
     - cron: "13 5 * * 1-5"   # 10:43 IST (first retry)
     - cron: "43 8 * * 1-5"   # 14:13 IST (second retry)
-    - cron: "23 12 * * 1-5"  # 17:53 IST (last retry of the day)
+    - cron: "23 12 * * 1-5"  # 17:53 IST (third retry)
+    - cron: "45 16 * * 1-5"  # 22:15 IST (night recovery: last chance of the day;
+                             #  guards make it a seconds-long skip when done)
   workflow_dispatch: {}   # manual "Run workflow" button for testing
 
 permissions:
@@ -23,18 +25,39 @@ concurrency:
 jobs:
   write:
     runs-on: ubuntu-latest
-    timeout-minutes: 300   # headroom for slow CPU runs of larger models (qwen2.5:14b)
+    timeout-minutes: 350   # headroom for slow CPU runs of larger models (qwen2.5:14b):
+                           # worst case = outline + 6 chapters + critique + one full-story
+                           # revision cycle (60-min calls, retryable)
     steps:
       - uses: actions/checkout@v4
 
+      - name: Skip if today's story is already written
+        id: guard
+        run: |
+          STORY="data/stories/story-$(TZ='Asia/Kolkata' date +%F).md"
+          if [ -f "$STORY" ]; then
+            echo "today's story already exists (${STORY}); nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != 'true'
         with:
           python-version: "3.12"
 
       - name: Install pipeline (core only, no image stack)
+        if: steps.guard.outputs.skip != 'true'
         run: pip install -r requirements-min.txt
 
+      - name: Cache the Ollama model (9 GB pull becomes seconds)
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.ollama/models
+          key: ollama-${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
+
       - name: Set up Ollama with the local model
+        if: steps.guard.outputs.skip != 'true'
         env:
           OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
         run: |
@@ -45,11 +68,15 @@ jobs:
           ollama pull "$OLLAMA_MODEL"
 
       - name: Research trends and write today's story
+        if: steps.guard.outputs.skip != 'true'
         env:
           OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
           STORY_KEY: ${{ secrets.STORY_KEY }}
+          # optional quality tuning without file edits (repo Variables tab)
+          QUALITY_STORY_GATE: ${{ vars.QUALITY_STORY_GATE }}
+          QUALITY_WINNER_GATE: ${{ vars.QUALITY_WINNER_GATE }}
         run: |
           if [ -z "$STORY_KEY" ]; then
             echo "ERROR: STORY_KEY secret is missing. Stories are committed to a"
@@ -62,6 +89,7 @@ jobs:
           python run_agent.py write
 
       - name: Commit the story to the archive
+        if: steps.guard.outputs.skip != 'true'
         run: |
           git config user.name "story-pipeline-bot"
           git config user.email "actions@users.noreply.github.com"
@@ -74,4 +102,23 @@ jobs:
           fi
 
       - name: Show today's story (first lines)
+        if: steps.guard.outputs.skip != 'true'
         run: head -n 25 data/stories/story-*.md || true
+
+      - name: Report the failure to Agent O (incident log)
+        if: failure()
+        run: |
+          set -u
+          REASON=$(grep -hiE "error|timeout|exception|failed|refused|reset|cancelled|traceback|space" data/logs/pipeline.log 2>/dev/null | tail -n 4 | tr '\n' ' ' | cut -c1-300)
+          [ -n "$REASON" ] || REASON="workflow failed before any pipeline log line matched"
+          python3 pipeline/status.py log --agent W --workflow "Daily Story Writer" \
+            --reason "$REASON" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true
+          git config user.name "story-pipeline-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/status/ || true
+          if ! git diff --cached --quiet; then
+            git pull --rebase --autostash || true
+            git commit -m "agent-o: incident logged for Daily Story Writer [skip ci]"
+            git push || true
+          fi

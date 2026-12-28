@@ -1,0 +1,131 @@
+name: Factory Status Report
+
+# Agent O, the orchestrator: every night at 23:45 IST it holds the "factory
+# morning meeting". It inventories the factory, reads the incidents that the
+# production agents logged during the day, diagnoses each one against the
+# rulebook in pipeline/status.py, RESTARTS the failed runs it is allowed to
+# restart (transient failures; guards make re-runs safe and idempotent),
+# escalates anything that needs the CEO, and reviews the last 7 days for
+# repeating patterns. No model, no pip install (stdlib python3), ~1 minute.
+#
+# Why gh run rerun and not workflow_dispatch: GITHUB_TOKEN cannot dispatch
+# workflows (GitHub's recursion rule), but it CAN re-run a failed run it
+# already has (actions: write). If the rerun is ever refused, the retry and
+# backstop triggers from v1.30 remain the recovery path.
+on:
+  schedule:
+    - cron: "15 18 * * *"   # 23:45 IST daily
+  workflow_dispatch: {}
+
+permissions:
+  contents: write          # commit the ops log (incidents + restart bookkeeping)
+  actions: write           # restart failed production runs (gh run rerun)
+
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Inventory the factory
+        run: |
+          set -u
+          {
+          echo "================ FACTORY STATUS ================"
+          echo "Date (IST): $(TZ='Asia/Kolkata' date '+%A %Y-%m-%d %H:%M')"
+          echo
+          # --- today's story ---
+          TODAY="story-$(TZ='Asia/Kolkata' date +%F).md"
+          if [ -f "data/stories/${TODAY}" ]; then
+            echo "TODAY: story written (${TODAY})"
+          else
+            DOW=$(TZ='Asia/Kolkata' date +%u)
+            if [ "$DOW" -le 5 ]; then
+              echo "TODAY: MISSING STORY - Agent O will diagnose below; the night recovery trigger (22:15 IST) was the last chance."
+            else
+              echo "TODAY: weekend, the writer rests (by design)."
+            fi
+          fi
+          echo
+          # --- the archive so far ---
+          COUNT=$(ls data/stories/story-*.md 2>/dev/null | grep -c . || true)
+          echo "ARCHIVE: ${COUNT} stories total."
+          echo
+          # --- encryption sanity: every story file must be ciphertext ---
+          TOTAL=$(ls data/stories/story-*.md 2>/dev/null | wc -l || true)
+          PLAIN=$(grep -L "PIPELINE-ENCRYPTED" data/stories/story-*.md 2>/dev/null | wc -l || true)
+          echo "PRIVACY: ${PLAIN} of ${TOTAL} story files are NOT encrypted."
+          if [ "${PLAIN}" -gt 0 ]; then
+            echo "WARNING: plaintext story files found - never publish these; re-encrypt."
+          else
+            echo "PRIVACY: archive fully encrypted (KDP web-safe)."
+          fi
+          echo
+          # --- winners and books ---
+          LATEST_WINNER=$(ls data/winners/winner-*.md 2>/dev/null | tail -1 || true)
+          echo "JUDGE:   latest winner record: ${LATEST_WINNER:-none yet}"
+          LATEST_BOOK=$(ls -d data/books/*/ 2>/dev/null | tail -1 || true)
+          echo "PRODUCER: latest book package: ${LATEST_BOOK:-none yet}"
+          LATEST_VERDICT=$(ls data/books/book-*/REVIEW-VERDICT.md 2>/dev/null | tail -1 || true)
+          VERDICT_LINE=$(grep -m1 'Verdict:' "$LATEST_VERDICT" 2>/dev/null || true)
+          echo "AGENT O:  latest review: ${LATEST_VERDICT:-none yet} ${VERDICT_LINE}"
+          LATEST_BUNDLE=$(ls data/books/*-sealed.7z 2>/dev/null | tail -1 || true)
+          echo "BUNDLER:  latest sealed bundle: ${LATEST_BUNDLE:-none yet}"
+          echo "================================================"
+          } | tee /tmp/inventory.txt
+          cat /tmp/inventory.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Gather today's run results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data/status
+          gh run list --limit 60 \
+            --json databaseId,workflowName,conclusion,createdAt,event \
+            > data/status/runs.json
+          echo "collected $(wc -l < data/status/runs.json) bytes of run status"
+
+      - name: Agent O morning meeting (attendance, diagnosis, prevention)
+        run: |
+          python3 - <<'PY'
+          from pipeline import status
+          md, reruns = status.render_meeting("data/status/runs.json")
+          print(md)
+          open("meeting.md", "w", encoding="utf-8").write(md)
+          open("data/status/rerun-ids.txt", "w", encoding="utf-8").write(
+              "\n".join(reruns))
+          PY
+          cat meeting.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Self-heal - restart failed runs (best effort)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -s data/status/rerun-ids.txt ]; then
+            while read -r RID; do
+              [ -n "$RID" ] || continue
+              echo "AGENT O: restarting failed run $RID"
+              if gh run rerun --failed "$RID"; then
+                echo "AGENT O: restart issued for run $RID"
+              else
+                echo "AGENT O: rerun of $RID was not permitted - the retry/backstop triggers remain the recovery path"
+              fi
+            done < data/status/rerun-ids.txt
+          else
+            echo "AGENT O: nothing to restart today"
+          fi
+
+      - name: Commit the ops log
+        run: |
+          rm -f data/status/runs.json data/status/rerun-ids.txt   # ephemeral scratch
+          git config user.name "story-pipeline-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/status/incidents.jsonl data/status/rerun-log.jsonl
+          if ! git diff --cached --quiet; then
+            git pull --rebase --autostash || true
+            git commit -m "agent-o: ops log updated [skip ci]"
+            git push || echo "push failed - the next meeting picks the log up locally"
+          else
+            echo "ops log unchanged"
+          fi
