@@ -6,6 +6,7 @@ Usage:
     python run_agent.py judge                                    Saturday: select the best story
     python run_agent.py produce                                  Sunday: build the KDP eBook
     python run_agent.py bundle                                  1st of month: monthly anthology
+    python run_agent.py postmortem      after a refused week: root cause + writer focus
     python run_agent.py auto                                     pick the right agent for today
     python run_agent.py test                                     offline dry-run (no API, no model)
     python run_agent.py export [DIR]                            backup: decrypt stories to plaintext
@@ -20,7 +21,7 @@ import datetime as dt
 import logging
 import sys
 
-from pipeline import bundler, config, judge as judge_mod, producer as producer_mod
+from pipeline import bundler, config, judge as judge_mod, postmortem, producer as producer_mod
 from pipeline import storage, writer
 from pipeline.llm import LLM
 from pipeline.search import Researcher, format_research
@@ -87,6 +88,43 @@ def cmd_produce(cfg: dict, date: dt.date) -> int:
     print(f"Cover: {result['cover']}")
     print(f"Compliance: {'PASS' if result['compliance_pass'] else 'FAIL'}")
     return 0 if result["compliance_pass"] else 1
+
+
+def cmd_review(cfg: dict, date: dt.date) -> int:
+    """Agent O's own review of the latest finished book (pre-CEO gate)."""
+    llm = LLM(cfg)
+    if not llm.healthy():
+        print("Ollama is not reachable - start it first.")
+        return 2
+    result = producer_mod.review_book(llm, cfg, date)
+    if result.get("skipped"):
+        print(result["skipped"])
+        return 0
+    print(f"Review verdict: {result['verdict']} ({result['total']}/100) - "
+          f"{result['book_dir']}")
+    for r in result["reasons"]:
+        print(f"  - {r}")
+    return 0 if result["verdict"] == "PASS" else 1
+
+
+def cmd_postmortem(cfg: dict, date: dt.date) -> int:
+    """Agent O's root-cause meeting after a refused week: analyze the scores,
+    write the post-mortem, update the writer's FOCUS.md for the coming week."""
+    llm = LLM(cfg)
+    if not llm.healthy():
+        print("Ollama is not reachable - start it first.")
+        return 2
+    result = postmortem.run_postmortem(llm)
+    if result.get("skipped"):
+        print(result["skipped"])
+        return 0
+    if result.get("error"):
+        print(result["error"])
+        return 1
+    print(f"post-mortem for week {result['week']}: best {result['best']}/100 "
+          f"vs bar {result['gate']}/100")
+    print(f"writer focus updated ({result['rules']} rules) -> {result['focus']}")
+    return 0
 
 
 def cmd_bundle(cfg: dict, date: dt.date) -> int:
@@ -179,8 +217,8 @@ def cmd_test(cfg: dict) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Kids Story Publishing Pipeline")
-    ap.add_argument("command", choices=["write", "judge", "produce", "bundle",
-                                        "auto", "test", "export"])
+    ap.add_argument("command", choices=["write", "judge", "produce", "review",
+                                        "postmortem", "bundle", "auto", "test", "export"])
     ap.add_argument("target", nargs="?", default=None,
                     help="for export: output directory (default: story-backup-YYYY-MM-DD)")
     ap.add_argument("--date", help="override today's date (YYYY-MM-DD)", default=None)
@@ -202,6 +240,10 @@ def main() -> int:
         return cmd_judge(cfg, date)
     if args.command == "produce":
         return cmd_produce(cfg, date)
+    if args.command == "review":
+        return cmd_review(cfg, date)
+    if args.command == "postmortem":
+        return cmd_postmortem(cfg, date)
     if args.command == "bundle":
         return cmd_bundle(cfg, date)
     if args.command == "export":
