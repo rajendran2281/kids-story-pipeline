@@ -13,16 +13,21 @@ name: Sunday Status Call
 # Sunday's call went out. The spoken text carries the book title
 # (private call) but it is never printed or committed; only a
 # title-free call log lands in the repo.
-# One-time setup (free Telegram call):
+# One-time setup (free Telegram call, NO APIKEY needed):
 #   1. Install Telegram on the phone, sign in.
 #   2. Telegram Settings > Privacy and Security > Calls > Everybody.
-#   3. In Telegram, send /start to @CallMeBot_txtbot and follow the
-#      activation: the bot replies with the APIKEY.
-#   4. Repo Settings > Secrets and variables:
-#      - secret CALLMEBOT_USER  = your Telegram @username
-#      - secret CALLMEBOT_APIKEY = the key from the bot
-#      (optional, paid GSM fallback: secret CALLMEBOT_PHONE = +91...,
-#       variable CALL_TRANSPORT = gsm)
+#   3. Authorize once: open t.me/CallMeBot_API in Telegram (or click
+#      the "Click here to authorize" link on api.callmebot.com) and
+#      allow the bot to contact you.
+#   4. Repo Settings > Secrets: secret CALLMEBOT_USER = @your-username
+#      (optional, paid GSM fallback: secrets CALLMEBOT_PHONE +
+#       CALLMEBOT_APIKEY, and variable CALL_TRANSPORT = gsm)
+# Skip-detection (v1.38): CallMeBot answers HTTP 200 even when it skips
+# the call ("FLOOD - too many users", "user not authorized"). The
+# module inspects the response body in memory (never printed) and
+# treats a skipped call as FAILED: this run turns red, Agent O logs the
+# incident, and the Monday 07:30 IST backstop retries (the 36h window
+# only blocks a retry after a SUCCESSFUL call).
 # Without the secrets the workflow skips politely in ~1 minute - the
 # factory keeps running.
 on:
@@ -53,17 +58,22 @@ jobs:
       - name: Guard - call secrets present?
         id: guard
         env:
+          CALL_TRANSPORT: ${{ vars.CALL_TRANSPORT || 'telegram' }}
           CALLMEBOT_USER: ${{ secrets.CALLMEBOT_USER }}
           CALLMEBOT_PHONE: ${{ secrets.CALLMEBOT_PHONE }}
           CALLMEBOT_APIKEY: ${{ secrets.CALLMEBOT_APIKEY }}
         run: |
-          if [ -z "$CALLMEBOT_APIKEY" ] || { [ -z "$CALLMEBOT_USER" ] && [ -z "$CALLMEBOT_PHONE" ]; }; then
-            echo "Call secrets missing - call skipped. One-time setup (free Telegram call):"
+          MISSING=0
+          if [ "$CALL_TRANSPORT" = "telegram" ] && [ -z "$CALLMEBOT_USER" ]; then MISSING=1; fi
+          if [ "$CALL_TRANSPORT" = "gsm" ] && { [ -z "$CALLMEBOT_PHONE" ] || [ -z "$CALLMEBOT_APIKEY" ]; }; then MISSING=1; fi
+          if [ "$CALL_TRANSPORT" = "both" ] && { [ -z "$CALLMEBOT_USER" ] || [ -z "$CALLMEBOT_PHONE" ] || [ -z "$CALLMEBOT_APIKEY" ]; }; then MISSING=1; fi
+          if [ "$MISSING" = "1" ]; then
+            echo "Call secrets missing for transport '$CALL_TRANSPORT' - call skipped. One-time setup (free Telegram call):"
             echo "  1. Install Telegram and sign in"
             echo "  2. Settings > Privacy and Security > Calls > Everybody"
-            echo "  3. Send /start to @CallMeBot_txtbot, follow activation, save the APIKEY"
-            echo "  4. Repo secrets: CALLMEBOT_USER = @your-username, CALLMEBOT_APIKEY = <key>"
-            echo "  (paid GSM fallback instead: CALLMEBOT_PHONE = +91..., CALLMEBOT_APIKEY, variable CALL_TRANSPORT = gsm)"
+            echo "  3. Authorize once: open t.me/CallMeBot_API in Telegram and allow the bot"
+            echo "  4. Repo secret: CALLMEBOT_USER = @your-username (no APIKEY needed for Telegram calls)"
+            echo "  (paid GSM fallback instead: secrets CALLMEBOT_PHONE + CALLMEBOT_APIKEY, variable CALL_TRANSPORT = gsm)"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 

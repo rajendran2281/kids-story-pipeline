@@ -83,12 +83,28 @@ jobs:
         run: |
           git config user.name "story-pipeline-bot"
           git config user.email "actions@users.noreply.github.com"
+          # sync BEFORE committing so the push below can never be rejected
+          # (a rejected push once lost a whole week's scorecard: 2026-12-26)
+          git pull --rebase --autostash || true
+          resolve_union() {
+            for f in $(git ls-files -u | awk '{print $4}' | sort -u); do
+              { git show ":2:$f" 2>/dev/null || true; git show ":3:$f" 2>/dev/null || true; } > /tmp/union.$$
+              [ -s /tmp/union.$$ ] && cp /tmp/union.$$ "$f" || true
+              rm -f /tmp/union.$$
+              git add "$f" 2>/dev/null || true
+            done
+            GIT_EDITOR=true git rebase --continue 2>/dev/null || true
+          }
           git add data/winners/ data/quality/
           if git diff --cached --quiet; then
             echo "No winner record to commit"
           else
             git commit -m "judge: week $(date -u +%V) winner"
-            git push
+            git pull --rebase --autostash || true
+            resolve_union
+            git push || { echo "push rejected once - pulling and retrying"; \
+                          sleep 20; git pull --rebase --autostash || true; \
+                          resolve_union; git push; }
           fi
 
       - name: Show the ranking
@@ -99,6 +115,15 @@ jobs:
         if: failure()
         run: |
           set -u
+          resolve_union() {
+            for f in $(git ls-files -u | awk '{print $4}' | sort -u); do
+              { git show ":2:$f" 2>/dev/null || true; git show ":3:$f" 2>/dev/null || true; } > /tmp/union.$$
+              [ -s /tmp/union.$$ ] && cp /tmp/union.$$ "$f" || true
+              rm -f /tmp/union.$$
+              git add "$f" 2>/dev/null || true
+            done
+            GIT_EDITOR=true git rebase --continue 2>/dev/null || true
+          }
           REASON=$(grep -hiE "error|timeout|exception|failed|refused|reset|cancelled|traceback|space" data/logs/pipeline.log 2>/dev/null | tail -n 4 | tr '\n' ' ' | cut -c1-300)
           [ -n "$REASON" ] || REASON="workflow failed before any pipeline log line matched"
           python3 pipeline/status.py log --agent J --workflow "Weekly Story Judge" \

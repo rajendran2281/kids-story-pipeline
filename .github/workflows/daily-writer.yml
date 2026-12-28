@@ -93,12 +93,28 @@ jobs:
         run: |
           git config user.name "story-pipeline-bot"
           git config user.email "actions@users.noreply.github.com"
+          # sync BEFORE committing so the push below can never be rejected
+          # (a rejected push once lost a finished story: 2026-12-28)
+          git pull --rebase --autostash || true
+          resolve_union() {
+            for f in $(git ls-files -u | awk '{print $4}' | sort -u); do
+              { git show ":2:$f" 2>/dev/null || true; git show ":3:$f" 2>/dev/null || true; } > /tmp/union.$$
+              [ -s /tmp/union.$$ ] && cp /tmp/union.$$ "$f" || true
+              rm -f /tmp/union.$$
+              git add "$f" 2>/dev/null || true
+            done
+            GIT_EDITOR=true git rebase --continue 2>/dev/null || true
+          }
           git add data/stories/
           if git diff --cached --quiet; then
             echo "No new story to commit"
           else
             git commit -m "story: add $(date -u +%F)"
-            git push
+            git pull --rebase --autostash || true
+            resolve_union
+            git push || { echo "push rejected once - pulling and retrying"; \
+                          sleep 20; git pull --rebase --autostash || true; \
+                          resolve_union; git push; }
           fi
 
       - name: Show today's story (first lines)
@@ -109,6 +125,15 @@ jobs:
         if: failure()
         run: |
           set -u
+          resolve_union() {
+            for f in $(git ls-files -u | awk '{print $4}' | sort -u); do
+              { git show ":2:$f" 2>/dev/null || true; git show ":3:$f" 2>/dev/null || true; } > /tmp/union.$$
+              [ -s /tmp/union.$$ ] && cp /tmp/union.$$ "$f" || true
+              rm -f /tmp/union.$$
+              git add "$f" 2>/dev/null || true
+            done
+            GIT_EDITOR=true git rebase --continue 2>/dev/null || true
+          }
           REASON=$(grep -hiE "error|timeout|exception|failed|refused|reset|cancelled|traceback|space" data/logs/pipeline.log 2>/dev/null | tail -n 4 | tr '\n' ' ' | cut -c1-300)
           [ -n "$REASON" ] || REASON="workflow failed before any pipeline log line matched"
           python3 pipeline/status.py log --agent W --workflow "Daily Story Writer" \
@@ -119,6 +144,7 @@ jobs:
           git add data/status/ || true
           if ! git diff --cached --quiet; then
             git pull --rebase --autostash || true
+            resolve_union
             git commit -m "agent-o: incident logged for Daily Story Writer [skip ci]"
             git push || true
           fi
