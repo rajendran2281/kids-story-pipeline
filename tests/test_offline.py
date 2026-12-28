@@ -77,6 +77,16 @@ class FakeLLM(LLM):
                                "justification": "Best emotional arc of the week.",
                                "polish_notes": ["check the ending pace",
                                                 "illustrate the rooftop scene"]})
+        if "sentence surgery" in user:
+            # rewrite every flagged sentence without any stock phrasing
+            out = {"rewrites": []}
+            for line in user.splitlines():
+                if line.strip() and line.strip()[0].isdigit() and ":" in line:
+                    _id, sent = line.split(":", 1)
+                    out["rewrites"].append({
+                        "id": int(_id.strip()),
+                        "text": "Maya gripped the rail and looked away."})
+            return json.dumps(out)
         if "Proofread this story" in user:
             return user.split("STORY:\n", 1)[1]
         if "Rewrite the story to lift every weak criterion" in user:
@@ -249,6 +259,52 @@ def test_agent_o(tmp: Path) -> None:
     print("agent O: incident log + rulebook + morning meeting + once-only restart OK")
 
 
+def test_surgical_revision(tmp: Path) -> None:
+    """v1.39 sentence surgery: stock phrases are repaired in ONE small LLM
+    call (a few sentences), not via a 60-minute full-story rewrite."""
+    with patch.dict("os.environ", {"PIPELINE_DATA_DIR": str(tmp),
+                                   "IMAGES_ENABLED": "false"}):
+        cfg = config_mod.load_config()
+        good = " ".join(f"Maya counted wire {i} on roof section {i}. "
+                        for i in range(1, 15))
+        bad = ("Her eyes sparkled with excitement. Maya counted the panels twice. "
+               "Her heart pounded. Arjun waved from the roof. "
+               "She couldn't help but grin. Her heart raced. "
+               "Maya gripped the ladder and climbed.")
+        flagged = qa.flagged_sentences(bad, cfg)
+        assert len(flagged) == 4, flagged
+        assert all("sparkled" in s or "pounded" in s or "couldn't" in s
+                   or "raced" in s for _, s in flagged), flagged
+        seen = []
+        class StubLLM:
+            def json_chat(self, system, user, temperature=None):
+                seen.append(user)
+                ids = [int(l.split(":", 1)[0]) for l in user.splitlines()
+                       if l.strip() and l.strip()[0].isdigit()]
+                return {"rewrites": [
+                    {"id": i, "text": "Maya gripped the railing and stared."}
+                    for i in ids]}
+        fixed_text, fixed = qa.surgical_revision(StubLLM(), cfg, bad)
+        assert fixed == len(flagged), (fixed, len(flagged))
+        assert qa.tell_matches(fixed_text) == [] or \
+            len(qa.tell_matches(fixed_text)) < len(qa.tell_matches(bad))
+        assert "eyes sparkled" not in fixed_text.lower()
+        assert "heart pounded" not in fixed_text.lower()
+        # the call payload stays SMALL: only the flagged sentences go out,
+        # never the full story
+        assert len(seen) == 1
+        assert "Maya counted the panels twice" not in seen[0]
+        assert "Arjun waved from the roof" not in seen[0]
+        assert "Maya gripped the ladder" not in seen[0]
+        assert "eyes sparkled" in seen[0], "flagged sentence must be sent"
+        # clean prose gets no LLM call at all
+        seen.clear()
+        text2, fixed2 = qa.surgical_revision(StubLLM(), cfg, good)
+        assert fixed2 == 0 and not seen, "clean text must not trigger surgery"
+        print("quality: surgical revision repairs stock phrases in one "
+              "small call OK")
+
+
 def test_quality_loop(tmp: Path) -> None:
     """v1.33 quality loop: refused week -> scorecard numbers -> Agent O's
     post-mortem -> writer FOCUS.md -> the focus is injected into the next
@@ -383,31 +439,55 @@ def test_weekly_call(tmp: Path) -> None:
         assert "ரிவியூவும் பாஸ்" in wc.build_script(st)
 
         # 3) send_call: Telegram (free, default) + GSM URLs carry the
-        #    script + Tamil voice; the response body is dropped
+        #    script + Tamil voice; the response body decides success
+        #    (CallMeBot answers HTTP 200 even when it SKIPS the call)
+        OK_BODY = ("Checking Authorization for @boss... Autorization OK "
+                   "User: @boss Text to speech: <echo> Starting Telegram "
+                   "Audio Call. Script started! End.")
+        FLOOD_BODY = ("Checking Authorization for @boss... Autorization OK "
+                      "Starting Telegram Audio Call. Error: FLOOD - Too "
+                      "many users making calls at this time. "
+                      "This call was skipped.")
+        UNAUTH_BODY = ("Checking Authorization for @boss... Using bot: "
+                       "@CallMeBot_API Authorization for user @boss is "
+                       "not received. Warning! User not authorized.")
         seen = []
+        bodies = [OK_BODY, OK_BODY, FLOOD_BODY, UNAUTH_BODY]
         def fake_get(url, timeout=30):
             seen.append(url)
-            return 200
+            return 200, bodies.pop(0)
         orig_get = wc._http_get
         wc._http_get = fake_get
         try:
+            # telegram WITHOUT apikey (not needed for Telegram calls)
             rs = wc.send_call(script, transport="telegram", user="@boss",
-                              apikey="key123", voice="ta-IN-Standard-A")
+                              voice="ta-IN-Standard-A")
+            # gsm fallback (apikey still required there)
             rs += wc.send_call(script, transport="gsm",
                                phone="+919999999999", apikey="key123",
                                voice="ta-IN-Standard-A")
+            # a flooded call must be reported as FAILED so the Monday
+            # backstop retries (the 36h window keys on success only)
+            rs += wc.send_call(script, transport="telegram", user="@boss",
+                              voice="ta-IN-Standard-A")
+            # an unauthorized user must be reported as FAILED too
+            rs += wc.send_call(script, transport="telegram", user="@boss",
+                              voice="ta-IN-Standard-A")
             rs += wc.send_call(script)   # no creds -> graceful skip
         finally:
             wc._http_get = orig_get
-        assert len([r for r in rs if r["ok"]]) == 2, rs
-        assert all("transport" in r and "HTTP 200" in r["detail"] for r in rs[:2]), rs
+        assert rs[0]["ok"] and "call placed" in rs[0]["detail"], rs[0]
+        assert rs[1]["ok"] and "call placed" in rs[1]["detail"], rs[1]
+        assert not rs[2]["ok"] and "flood" in rs[2]["detail"].lower(), rs[2]
+        assert not rs[3]["ok"] and "not authorized" in rs[3]["detail"], rs[3]
+        assert rs[-1]["ok"] is False, "no-credentials must not raise"
         assert seen[0].startswith(wc.TELEGRAM_ENDPOINT), seen
         assert urllib.parse.quote_plus(script) in seen[0], "script not sent"
         assert "rpt=2" in seen[0], "the briefing must be spoken twice"
-        assert "user=%40boss" in seen[0], seen[0]
+        assert "user=%40boss" in seen[0] and "apikey" not in seen[0], \
+            "telegram needs only the username"
         assert seen[1].startswith(wc.CALL_ENDPOINT) \
-            and "%2B919999999999" in seen[1], seen
-        assert rs[-1]["ok"] is False, "no-credentials must not raise"
+            and "%2B919999999999" in seen[1] and "apikey=key123" in seen[1], seen
 
         # 4) the call log is TITLE-FREE and the 36h window blocks a re-call
         wc.log_call(st, True, len(script), transport="telegram+gsm")
@@ -451,6 +531,9 @@ def main() -> int:
     agent_o_tmp = Path(tempfile.mkdtemp(prefix="pipeline-agent-o-"))
     test_agent_o(agent_o_tmp)
     shutil.rmtree(agent_o_tmp, ignore_errors=True)
+    surgical_tmp = Path(tempfile.mkdtemp(prefix="pipeline-surgical-"))
+    test_surgical_revision(surgical_tmp)
+    shutil.rmtree(surgical_tmp, ignore_errors=True)
     quality_tmp = Path(tempfile.mkdtemp(prefix="pipeline-quality-"))
     test_quality_loop(quality_tmp)
     shutil.rmtree(quality_tmp, ignore_errors=True)
