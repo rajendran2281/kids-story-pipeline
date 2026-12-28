@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from pipeline import config as config_mod
 from pipeline import judge as judge_mod
 from pipeline import producer as producer_mod
+from pipeline import storage
 from pipeline import bundler, writer
 from pipeline import qa
 from pipeline.llm import LLM
@@ -162,10 +163,95 @@ def test_quality_gates(tmp: Path) -> None:
               "AI-style/generic-titles all BLOCKED")
 
 
+def test_agent_o(tmp: Path) -> None:
+    """Agent O's ops office: incident log, diagnosis rulebook, morning meeting
+    with self-healing decisions, and the once-only restart rule."""
+    from pipeline import status as st
+
+    sd = tmp / "status"
+    sd.mkdir(parents=True, exist_ok=True)
+
+    # 1) the incident log: scrubbed, one line per failure, window respected
+    rec = st.log_incident("W", "Daily Story Writer",
+                          "editor revision call timed out\n  after 3600s",
+                          "https://github.com/x/y/actions/runs/111",
+                          status_dir=sd)
+    assert rec["reason"] == "editor revision call timed out after 3600s", rec
+    assert len(rec["reason"]) <= 300
+    today = "2026-12-28"
+
+    def _inc(date, agent, wf, reason, rid):
+        return {"ts": "2026-12-28T10:00:00+00:00", "date_ist": date,
+                "agent": agent, "workflow": wf, "reason": reason,
+                "run_url": f"https://github.com/x/y/actions/runs/{rid}"}
+
+    lines = [
+        _inc(today, "W", "Daily Story Writer",
+             "editor revision call timed out after 3600s", 111),
+        _inc(today, "P", "KDP Book Producer",
+             "runner received shutdown signal mid-job", 555),
+        _inc(today, "P", "KDP Book Producer",
+             "decrypt failed: wrong STORY_KEY", 222),
+        _inc("2026-12-27", "J", "Weekly Story Judge",
+             "ollama pull failed: connection refused", 444),
+        _inc("2026-12-26", "J", "Weekly Story Judge",
+             "ollama api/tags connection reset", 445),
+        _inc("2026-12-10", "W", "Daily Story Writer",
+             "ancient incident outside the 7-day window", 999),
+    ]
+    (sd / "incidents.jsonl").write_text(
+        "\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+    week = st.load_incidents(days=7, status_dir=sd)
+    assert len(week) == 5, f"window must drop the 18-day-old incident: {len(week)}"
+
+    # 2) the diagnosis rulebook
+    assert st.classify("call timed out after 3600s")["recovery"] == "RERUN"
+    assert "Ollama" in st.classify("ollama pull failed: connection refused")["cause"]
+    assert st.classify("decrypt failed: wrong STORY_KEY")["recovery"] == "HUMAN"
+    assert st.classify("story gate score below minimum")["recovery"] == "DESIGNED"
+    assert st.classify("something brand new exploded")["recovery"] == "RERUN"
+
+    # 3) the morning meeting: attendance, restarts, escalation, prevention
+    runs = [
+        {"databaseId": 111, "workflowName": "Daily Story Writer",
+         "conclusion": "failure", "createdAt": "2026-12-28T04:30:00Z"},
+        {"databaseId": 333, "workflowName": "Daily Story Writer",
+         "conclusion": "success", "createdAt": "2026-12-28T12:43:00Z"},
+        {"databaseId": 555, "workflowName": "KDP Book Producer",
+         "conclusion": "failure", "createdAt": "2026-12-28T09:00:00Z"},
+        {"databaseId": 222, "workflowName": "KDP Book Producer",
+         "conclusion": "failure", "createdAt": "2026-12-28T14:13:00Z"},
+        {"databaseId": 444, "workflowName": "Weekly Story Judge",
+         "conclusion": "failure", "createdAt": "2026-12-27T04:30:00Z"},
+    ]
+    rp = tmp / "runs.json"
+    rp.write_text(json.dumps(runs), encoding="utf-8")
+    monday = dt.date(2026, 12, 28)
+    md, reruns = st.render_meeting(rp, status_dir=sd, today=monday)
+    # writer self-recovered later -> not restarted; producer transient -> restarted
+    assert reruns == ["555"], f"only run 555 should be restarted: {reruns}"
+    assert "Writer (W): OK" in md and "Producer (P): FAILED" in md, md
+    assert "RESTARTING failed run 555" in md, md
+    assert "later run succeeded on its own" in md, md
+    # human escalation for the encryption failure, prevention for the judge
+    assert "STORY_KEY" in md and "HUMAN" in md, md
+    assert "RECURRING (2x in 7 days): Judge" in md, md
+    assert "Title:" not in md, "the meeting report must stay title-free"
+
+    # 4) once-only restarts: the bookkeeping blocks a second restart of 555
+    md2, reruns2 = st.render_meeting(rp, status_dir=sd, today=monday)
+    assert reruns2 == [], "a run must never be restarted twice"
+    assert "failed AGAIN after Agent O's earlier restart" in md2, md2
+    print("agent O: incident log + rulebook + morning meeting + once-only restart OK")
+
+
 def main() -> int:
     gates_tmp = Path(tempfile.mkdtemp(prefix="pipeline-gates-"))
     test_quality_gates(gates_tmp)
     shutil.rmtree(gates_tmp, ignore_errors=True)
+    agent_o_tmp = Path(tempfile.mkdtemp(prefix="pipeline-agent-o-"))
+    test_agent_o(agent_o_tmp)
+    shutil.rmtree(agent_o_tmp, ignore_errors=True)
     tmp = Path(tempfile.mkdtemp(prefix="pipeline-e2e-"))
     print(f"workspace: {tmp}")
     with patch.dict("os.environ", {"PIPELINE_DATA_DIR": str(tmp),
@@ -202,7 +288,16 @@ def main() -> int:
         j = judge_mod.judge_week(llm, cfg, dt.date(2026, 12, 26))
         assert "skipped" not in j, j
         print(f"judge: winner {j['winner']} ({j['total']}/100) -> {j['record']}")
-        record = (cfg["paths"]["winners"] / j["record"]).read_text()
+        # winner record is encrypted at rest (judge notes could leak plot
+        # details); read it back through the decrypting reader
+        wfile = cfg["paths"]["winners"] / j["record"]
+        raw_record = wfile.read_text(encoding="utf-8")
+        if raw_record.startswith("-----PIPELINE-ENCRYPTED-v1-----"):
+            assert "story-2026-12-21" not in raw_record, \
+                "winner record must be encrypted at rest"
+            record = storage.load_winner_text(wfile)
+        else:
+            record = raw_record
         assert "story-2026-12-21" in record
 
         # Sunday: produce
@@ -227,6 +322,23 @@ def main() -> int:
                    opf.find('idref="titlepage"', spine_at), "book must open on the cover"
             assert "All rights reserved" in z.read("OEBPS/copyright.xhtml").decode()
         print("checks:", ", ".join(c["check"] for c in p["checks"] if c["pass"]))
+
+        # Sunday night: Agent O reviews the final book before the CEO does
+        r = producer_mod.review_book(llm, cfg, dt.date(2026, 12, 27))
+        assert "skipped" not in r, r
+        print(f"review: {r['verdict']} ({r['total']}/100) -> {r['book_dir']}")
+        vfile = None
+        for cand in cfg["paths"]["books"].glob("book-*/REVIEW-VERDICT.md"):
+            vfile = cand
+        assert vfile is not None, "review verdict not written"
+        vtext = vfile.read_text(encoding="utf-8")
+        assert "**PASS**" in vtext, vtext
+        # verdict file must never leak the book title (public repo)
+        assert "Karthik" not in vtext, "title leaked into the review verdict"
+        # a second review run must skip (idempotent)
+        r2 = producer_mod.review_book(llm, cfg, dt.date(2026, 12, 27))
+        assert "skipped" in r2, r2
+        print("review: re-run skips idempotently")
     # Monthly bundle: extra winner records for December, then bundle on Jan 1.
     # STORY_KEY must stay set here: the bundler decrypts the story archive.
     with patch.dict("os.environ", {"STORY_KEY": "unit-test-key",
