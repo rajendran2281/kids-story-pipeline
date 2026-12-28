@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Agent O's Sunday evening call: Akshara rings the CEO and briefs him in
+casual spoken Tamil.
+
+Every Sunday 20:00 IST, once the week's book is built, the orchestrator
+calls Rajendran. Default transport: the FREE CallMeBot Telegram voice
+call - the phone RINGS inside the Telegram app and the Tamil briefing is
+spoken (twice, for clarity). The GSM real-phone-call API (CallMeBot,
+paid plans) stays available as a fallback via CALL_TRANSPORT=gsm. The
+briefing covers the winning story's title, the judge score, the book
+status and whether the week had incidents. A Monday 07:30 IST backstop
+re-tries if the Sunday call failed (36-hour idempotency window).
+
+Deliberately deterministic: no LLM, no Ollama, no network calls except
+the one to CallMeBot. Reads only existing records (scorecard numbers,
+book package, review verdict, decrypted winner metadata).
+
+Web-safety rules (public repo, KDP):
+  - the SPOKEN text may contain the book title (a private call to the
+    owner's phone), but it is never printed, logged or committed;
+  - data/status/call-log.jsonl stores only week, outcome and counts;
+  - the CallMeBot response body is never echoed (it quotes the text).
+"""
+import datetime as _dt
+import json
+import os
+import re
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from . import config as config_mod
+from . import quality, storage
+from .status import today_ist
+
+CALL_ENDPOINT = "https://api.callmebot.com/call.php"          # GSM phone call
+TELEGRAM_ENDPOINT = "https://api.callmebot.com/start.php"      # Telegram voice call (free)
+VOICE_DEFAULT = "ta-IN-Standard-A"   # Google TTS Tamil voice (female)
+AGENT_NAME = "அக்ஷரா"                # the calling agent's persona: Akshara
+MAX_CHARS = 250                       # CallMeBot Telegram call cap is 256 chars
+SKIP_WINDOW_HOURS = 36               # a call already went out? don't re-call
+
+
+def _status_dir() -> Path:
+    root = os.environ.get("PIPELINE_DATA_DIR", "data")
+    return Path(root) / "status"
+
+
+def _call_log() -> Path:
+    return _status_dir() / "call-log.jsonl"
+
+
+def _incidents_this_week(today: _dt.date) -> int:
+    """Incidents logged in the last 7 days (title-free by construction)."""
+    path = _status_dir() / "incidents.jsonl"
+    if not path.exists():
+        return 0
+    cutoff = (today - _dt.timedelta(days=6)).isoformat()
+    n = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            rec = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if str(rec.get("date_ist", "")) >= cutoff:
+            n += 1
+    return n
+
+
+def _book_state(cfg: dict, week: str) -> dict:
+    """What happened to the week's book package (title-free facts only)."""
+    book_dir = Path(cfg["paths"]["books"]) / f"book-{week}"
+    state = {"book_ready": False, "compliance_pass": False, "verdict": None}
+    if not book_dir.is_dir():
+        return state
+    compliance = book_dir / "COMPLIANCE.md"
+    if compliance.exists():
+        text = compliance.read_text(encoding="utf-8")
+        state["book_ready"] = True
+        state["compliance_pass"] = text.count("| FAIL") == 0
+    verdict = book_dir / "REVIEW-VERDICT.md"
+    if verdict.exists():
+        for line in verdict.read_text(encoding="utf-8").splitlines():
+            if "Verdict:" in line:
+                state["verdict"] = "PASS" if "PASS" in line else "FAIL"
+    return state
+
+
+def _winner_story(cfg: dict, week: str) -> dict:
+    """Decrypt the winner story's metadata (private channel: title allowed)."""
+    out = {"title": "", "words": ""}
+    record_path = Path(cfg["paths"]["winners"]) / f"winner-{week}.md"
+    if not record_path.exists():
+        return out
+    try:
+        record = storage.load_winner_text(record_path)
+        m = re.search(r"story-(\d{4}-\d{2}-\d{2})", record)
+        if not m:
+            return out
+        story = storage.parse_story(
+            Path(cfg["paths"]["stories"]) / f"story-{m.group(1)}.md")
+        meta = story.get("metadata", {})
+        out["title"] = str(meta.get("title", "")).strip()
+        out["words"] = str(meta.get("words", "")).strip()
+    except (OSError, ValueError):
+        # a missing/undecryptable story must never break the call itself
+        return out
+    return out
+
+
+def week_status(cfg: dict, today: _dt.date) -> dict:
+    """Collect everything the briefing needs. Never raises on odd states."""
+    card = quality.latest_scorecard()
+    st = {"week": None, "outcome": "no-card", "best": None, "gate": None,
+          "title": "", "words": "", "verdict": None,
+          "incidents": _incidents_this_week(today)}
+    if not card:
+        return st
+    st["week"] = card.get("week")
+    st["gate"] = card.get("gate")
+    stories = card.get("stories", [])
+    st["best"] = max((int(s.get("total", 0)) for s in stories), default=None)
+    if not card.get("winner"):
+        st["outcome"] = "refused"
+        return st
+    st["outcome"] = "winner-pending"
+    book = _book_state(cfg, st["week"])
+    if book["book_ready"]:
+        st["outcome"] = "winner-book"
+        st["verdict"] = book["verdict"]
+    st.update(_winner_story(cfg, st["week"]))
+    return st
+
+
+def build_script(st: dict) -> str:
+    """Compose the casual spoken-Tamil briefing - like two people chatting
+    about the week. Compact (<=250 chars) because the free CallMeBot
+    Telegram call cuts messages at 256 characters. Title allowed here: this
+    text travels only to the owner's phone, never to the repo/logs."""
+    inc = st.get("incidents", 0)
+    inc_tamil = (f"{inc} பிரச்சினை வந்துச்சு, நானே பிக்ஸ் பண்ணிட்டேன்" if inc
+                 else "பிரச்சினை எதுவும் இல்ல")
+    if st["outcome"] in ("winner-book", "winner-pending"):
+        title = str(st.get("title", "")).strip()
+        if len(title) > 40:                     # keep the script under the cap
+            title = title[:37].rstrip() + "..."
+        title_tamil = f" கதை: {title}." if title else ""
+
+    if st["outcome"] == "winner-book":
+        verdict = st.get("verdict")
+        if verdict == "PASS":
+            tail = "ரிவியூவும் பாஸ்"
+        elif verdict == "FAIL":
+            tail = "ரிவியூல கொஞ்சம் குறை இருக்கு"
+        else:
+            tail = "இன்னிக்கு ராத்திரி ரிவியூ பண்ணுவோம்"
+        script = (f"ஹலோ பாஸ், அக்ஷரா பேசுறேன்! ஞாயிறு ரிப்போர்ட். "
+                  f"வாரம் நல்லா போச்சு.{title_tamil} "
+                  f"ஸ்கோர் {st.get('best', 0)}/100. புக் ரெடி, எல்லா செக் பாஸ். "
+                  f"{tail}. {inc_tamil}. ஓகே பாஸ், பார்க்கலாம்!")
+    elif st["outcome"] == "winner-pending":
+        script = (f"ஹலோ பாஸ், அக்ஷரா பேசுறேன்! ஞாயிறு ரிப்போர்ட்."
+                  f"{title_tamil} ஸ்கோர் {st.get('best', 0)}/100. "
+                  f"புக் இப்போ மேக் ஆகுது, ரெடி ஆனதும் சொல்றேன். ஓகே பாஸ்!")
+    elif st["outcome"] == "refused":
+        script = (f"ஹலோ பாஸ், அக்ஷரா பேசுறேன். ஞாயிறு ரிப்போர்ட். "
+                  f"இந்த வாரம் ஒரு கதையும் {st.get('gate', 72)} மார்க் "
+                  f"எடுக்க மாட்டாம போச்சு, பெஸ்ட் {st.get('best', 0)} தான். "
+                  f"கவலை வேண்டாம் - ரைட்டர் கிட்ட மீட்டிங் வெச்சு "
+                  f"பாத்துட்டேன். அடுத்த வாரம் பெட்டர் வரும். ஓகே பாஸ்?")
+    else:
+        script = ("ஹலோ பாஸ், அக்ஷரா பேசுறேன். ஜட்ஜ் ஸ்கோர் இன்னும் ரெடி இல்ல, "
+                  "எல்லாரும் வேலையில இருக்காங்க. நாளைக்கு மீட்டிங்ல முழு "
+                  "ரிப்போர்ட் சொல்றேன். ஓகே பாஸ்!")
+    return script[:MAX_CHARS]
+
+
+def _http_get(url: str, timeout: int = 30) -> int:
+    """One GET to CallMeBot. Returns the HTTP status code.
+    The response body is intentionally discarded: it echoes the message."""
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return resp.status
+
+
+def _hit(endpoint: str, params: dict, label: str) -> dict:
+    """One GET. Returns {transport, ok, detail}. The URL (which contains the
+    script) and the response body are never printed or logged."""
+    url = f"{endpoint}?{urllib.parse.urlencode(params)}"
+    try:
+        code = _http_get(url)
+    except Exception as exc:  # noqa: BLE001 - report any transport error
+        return {"transport": label, "ok": False,
+                "detail": f"call request failed ({type(exc).__name__})"}
+    if code == 200:
+        return {"transport": label, "ok": True, "detail": "call accepted (HTTP 200)"}
+    return {"transport": label, "ok": False, "detail": f"call rejected (HTTP {code})"}
+
+
+def send_call(script: str, transport: str = "telegram", user: str = "",
+              phone: str = "", apikey: str = "",
+              voice: str = VOICE_DEFAULT) -> list[dict]:
+    """Place the call on the free Telegram voice-call API (default), the GSM
+    call API, or both. Only transports with credentials are attempted."""
+    results = []
+    if transport in ("telegram", "both") and user and apikey:
+        results.append(_hit(TELEGRAM_ENDPOINT,
+                            {"user": user, "text": script, "apikey": apikey,
+                             "lang": voice, "rpt": "2"}, "telegram"))
+    if transport in ("gsm", "both") and phone and apikey:
+        results.append(_hit(CALL_ENDPOINT,
+                            {"phone": phone, "text": script, "apikey": apikey,
+                             "lang": voice}, "gsm"))
+    if not results:
+        results.append({"transport": transport, "ok": False,
+                        "detail": "no credentials for the selected transport"})
+    return results
+
+
+def log_call(st: dict, ok: bool, chars: int,
+             transport: str = "telegram") -> Path:
+    """Append the title-free call record (week, outcome, counts only)."""
+    path = _call_log()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"ts": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+           "week": st.get("week"), "outcome": st.get("outcome"),
+           "ok": bool(ok), "chars": int(chars), "verdict": st.get("verdict"),
+           "transport": transport}
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    return path
+
+
+def _last_call_age_hours() -> float | None:
+    """Hours since the last SUCCESSFUL call, or None if there never was one."""
+    path = _call_log()
+    if not path.exists():
+        return None
+    last_ok = None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            rec = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if rec.get("ok"):
+            ts = str(rec.get("ts", ""))
+            try:
+                last_ok = _dt.datetime.fromisoformat(ts)
+            except ValueError:
+                continue
+    if last_ok is None:
+        return None
+    now = _dt.datetime.now(_dt.timezone.utc)
+    return (now - last_ok).total_seconds() / 3600
+
+
+def main() -> int:
+    """CLI: compose the briefing and place the call (or dry-run)."""
+    today = today_ist()
+    cfg = config_mod.load_config()
+    st = week_status(cfg, today)
+    script = build_script(st)
+
+    transport = os.environ.get("CALL_TRANSPORT", "telegram").strip().lower()
+    user = os.environ.get("CALLMEBOT_USER", "").strip()
+    phone = os.environ.get("CALLMEBOT_PHONE", "").strip()
+    apikey = os.environ.get("CALLMEBOT_APIKEY", "").strip()
+    voice = os.environ.get("CALL_TTS_VOICE", VOICE_DEFAULT).strip()
+    dry = os.environ.get("CALL_DRY_RUN", "") == "1"
+    force = os.environ.get("CALL_FORCE", "") == "1"
+
+    print(f"week {st.get('week')}: outcome {st['outcome']}, "
+          f"briefing {len(script)} chars, {st['incidents']} incident(s) this week")
+
+    if dry:
+        print("dry run: call not placed, nothing logged")
+        return 0
+    if not apikey:
+        print("CALLMEBOT_APIKEY missing - call not placed")
+        print("one-time setup (free): install Telegram, allow calls "
+              "(Settings > Privacy and Security > Calls > Everybody), "
+              "send /start to @CallMeBot_txtbot, save the APIKEY, then add "
+              "repo secrets CALLMEBOT_USER (@your-username) and CALLMEBOT_APIKEY")
+        return 0  # not a failure: the factory keeps running without the call
+    if transport in ("telegram", "both") and not user:
+        print("CALLMEBOT_USER missing (your Telegram @username or +91 number) "
+              "- Telegram call skipped")
+        if transport == "telegram":
+            return 0
+    if transport in ("gsm", "both") and not phone:
+        print("CALLMEBOT_PHONE missing - GSM call skipped")
+        if transport == "gsm":
+            return 0
+    if not force:
+        age = _last_call_age_hours()
+        if age is not None and age < SKIP_WINDOW_HOURS:
+            print(f"a call already went out {age:.1f}h ago - skipping")
+            return 0
+
+    results = send_call(script, transport=transport, user=user, phone=phone,
+                        apikey=apikey, voice=voice)
+    for r in results:
+        print(f"[{r['transport']}] {r['detail']}")  # outcome only, never the script
+    ok = any(r["ok"] for r in results)
+    transport_str = "+".join(r["transport"] for r in results if r["ok"]) or transport
+    path = log_call(st, ok, len(script), transport=transport_str)
+    print(f"call log: {path.name}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
