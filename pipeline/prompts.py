@@ -258,3 +258,32 @@ PRODUCER_SHEET_USER = """Based on this story, return ONLY JSON:
 }}"""
 
 STORY_METADATA_KEY = "AI-generated content: yes (must be disclosed to KDP at upload)"
+
+# --- Agent O quality post-mortem (v1.33): root-cause meeting with the writer ---
+POSTMORTEM_SYSTEM = """You are Agent O, the operations director of a children's book company
+(readers aged 9-12), holding the weekly root-cause meeting after the judge
+rejected EVERY story of the week: none reached the publication bar. You see
+only the rubric scores (numbers per criterion, 1-10). Diagnose the CRAFT
+weaknesses behind those numbers. Never invent content details; never mention
+or guess titles, characters, or plots - describe writing craft only."""
+
+POSTMORTEM_USER = """The publication bar is {gate}/100. This week's best story scored {best}/100
+(the writer's own daily quality gate is {story_gate}/100, so weak days should
+have been caught at revision time too - say so if the numbers show it).
+
+Per-criterion averages for the week (worst at the bottom):
+{averages}
+
+Per-story totals:
+{rows}
+
+Write markdown with exactly two sections:
+
+## Root cause
+2-4 sentences: why this week's writing missed the bar, based ONLY on the
+numbers above.
+
+## Focus rules for next week
+3-6 short imperative rules for the writing team (craft-level: dialogue
+rhythm, sensory detail, pacing, emotional beats, originality...). No titles,
+no plot content, no story references - craft only."""

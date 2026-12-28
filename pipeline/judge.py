@@ -3,7 +3,7 @@ picks the winner, saves a winner-YYYY-WW.md record with polish notes."""
 import datetime as _dt
 import logging
 
-from . import prompts, storage
+from . import prompts, quality, storage
 
 log = logging.getLogger("judge")
 
@@ -43,6 +43,8 @@ def judge_week(llm, cfg: dict, ref: _dt.date, min_stories: int = 2) -> dict:
         scored.append(result)
 
     if not scored:
+        quality.save_scorecard(ref, [], None, cfg["quality"]["winner_gate"],
+                                quarantined=len(stories))
         return {"skipped": "all of this week's stories are quarantined; "
                            "no winner, no book this week"}
 
@@ -52,6 +54,10 @@ def judge_week(llm, cfg: dict, ref: _dt.date, min_stories: int = 2) -> dict:
     gate = cfg["quality"]["winner_gate"]
     eligible = [r for r in scored if r["total"] >= gate]
     if not eligible:
+        # v1.33: save the week's numbers so Agent O can run the root-cause
+        # post-mortem and teach the writer for the coming week.
+        quality.save_scorecard(ref, scored, None, gate,
+                                quarantined=len(stories) - len(scored))
         msg = (f"no story reached the publication bar this week "
                f"(best {max(r['total'] for r in scored)}/100, gate {gate}/100). "
                f"No book will be produced.")
@@ -95,6 +101,8 @@ def judge_week(llm, cfg: dict, ref: _dt.date, min_stories: int = 2) -> dict:
     record = "\n".join(lines) + "\n"
     path = storage.save_winner(paths["winners"], ref, record)
     log.info("winner saved to %s", path.name)
+    quality.save_scorecard(ref, scored, f"story-{best['date']}", gate,
+                           quarantined=len(stories) - len(scored))
     return {"winner": f"story-{best['date']}", "title": best["title"],
             "total": best["total"], "record": path.name, "scores": scored,
             "justification": pick.get("justification", ""),

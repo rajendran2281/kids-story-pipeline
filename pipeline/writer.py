@@ -4,7 +4,7 @@ verifies the word count, and saves it to the archive."""
 import datetime as _dt
 import logging
 
-from . import prompts, qa, search, storage
+from . import prompts, qa, quality, search, storage
 
 log = logging.getLogger("writer")
 
@@ -51,14 +51,21 @@ def write_story(llm, researcher: search.Researcher, cfg: dict, date: _dt.date,
         f"- {t['date']}: '{t['title']}' (theme: {t['theme']}; hook: {t['hook']})"
         for t in recent) or "(no previous stories yet)"
 
-    # 3) Outline
+    # 3) Outline (with last week's editorial focus if Agent O ran a post-mortem)
+    focus = quality.focus_text()
+    if focus:
+        log.info("applying editorial focus from the quality post-mortem")
     log.info("asking %s for a story outline", llm.model)
+    outline_user = prompts.OUTLINE_USER.format(
+        date=date.isoformat(), recent=recent_block, research=research_block,
+        chapters=chapters_n, audience=cfg["story"]["audience"])
+    if focus:
+        outline_user += ("\n\nEDITORIAL FOCUS from last week's quality review "
+                         "(follow strictly):\n" + focus)
     outline = llm.json_chat(
         prompts.WRITER_SYSTEM.format(audience=cfg["story"]["audience"],
                                      language=cfg["story"]["language"]),
-        prompts.OUTLINE_USER.format(date=date.isoformat(), recent=recent_block,
-                                    research=research_block, chapters=chapters_n,
-                                    audience=cfg["story"]["audience"]))
+        outline_user)
     outline["title"] = _good_title(
         llm, (outline.get("title") or "").strip(), cfg, date)
     outline["chapters"] = outline.get("chapters", [])[:chapters_n]

@@ -354,6 +354,52 @@ def render_meeting(runs_path, status_dir: Path | None = None,
             escalations.append(f"- {AGENTS.get(str(inc.get('agent')), inc.get('agent'))}: "
                                f"{cls['fix']}  RUN: {inc.get('run_url') or '(n/a)'}")
     L.extend(escalations or ["- none. The factory can heal itself today."])
+
+    # v1.33 quality watch: did the judge clear the publication bar this week,
+    # and did the post-mortem teach the writer if not?
+    L.append("")
+    L.append("### 6. Quality watch (publication bar)")
+    qdir = Path(os.environ.get("PIPELINE_DATA_DIR", DATA_DIR)) / "quality"
+    cards = sorted(qdir.glob("week-*.json")) if qdir.exists() else []
+    if not cards:
+        L.append("- no weekly scorecards yet (first judge run: Saturday).")
+    else:
+        try:
+            card = json.loads(cards[-1].read_text(encoding="utf-8"))
+        except ValueError:
+            card = None
+        if not card:
+            L.append("- latest scorecard unreadable - inspect data/quality/.")
+        else:
+            week = card.get("week", "?")
+            gate = card.get("gate", "?")
+            stories = card.get("stories", [])
+            best = max((int(s.get("total", 0)) for s in stories), default=0)
+            if card.get("winner"):
+                L.append(f"- week {week}: WINNER {card['winner']} "
+                         f"(best {best}/100 vs bar {gate}/100). On track.")
+            else:
+                L.append(f"- week {week}: REFUSED - best {best}/100 vs bar "
+                         f"{gate}/100, {len(stories)} stories scored, "
+                         f"{card.get('quarantined', 0)} quarantined.")
+                crit: dict = {}
+                for s in stories:
+                    for k, v in (s.get("scores") or {}).items():
+                        crit.setdefault(k, []).append(int(v))
+                weak = sorted(((round(sum(v) / len(v), 1), k)
+                                for k, v in crit.items() if sum(v) / len(v) <= 7))
+                if weak:
+                    L.append("  - weak criteria: "
+                             + ", ".join(f"{k} ({a})" for a, k in weak))
+                pm = qdir / f"postmortem-{week}.md"
+                if pm.exists():
+                    focus = (qdir / "FOCUS.md").exists()
+                    L.append(f"  - post-mortem done ({pm.name}); writer focus "
+                             f"{'updated for the coming week' if focus else 'MISSING - rerun the post-mortem'}.")
+                else:
+                    L.append("  - POST-MORTEM MISSING - run the "
+                             "'Quality Post-Mortem' workflow (Actions tab) so "
+                             "next week's writing improves.")
     return "\n".join(L), [r["run_id"] for r in reruns]
 
 
