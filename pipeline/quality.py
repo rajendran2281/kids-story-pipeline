@@ -39,6 +39,11 @@ def postmortem_path(week: str) -> Path:
     return _quality_dir() / f"postmortem-{week}.md"
 
 
+def review_path(week: str) -> Path:
+    """Agent O's weekly ops review (winning weeks; v1.41)."""
+    return _quality_dir() / f"review-{week}.md"
+
+
 def focus_path() -> Path:
     return _quality_dir() / FOCUS_FILE
 
