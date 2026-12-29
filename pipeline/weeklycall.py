@@ -11,9 +11,20 @@ briefing covers the winning story's title, the judge score, the book
 status and whether the week had incidents. A Monday 07:30 IST backstop
 re-tries if the Sunday call failed (36-hour idempotency window).
 
-Deliberately deterministic: no LLM, no Ollama, no network calls except
-the one to CallMeBot. Reads only existing records (scorecard numbers,
-book package, review verdict, decrypted winner metadata).
+v1.42 adds the GUARANTEED channel: Akshara's briefing is ALSO delivered
+as a Telegram voice note through Rajendran's own bot (Bot API sendVoice
+- free forever, no congestion, no rate limit), synthesized with Edge
+online neural TTS (free, no API key, real Tamil voices). The ringing
+CallMeBot call stays best-effort (the free tier is often congested), and
+extra Sunday-evening cron slots multiply its chances. Each channel has
+its OWN 36-hour success window: a delivered voice note never blocks the
+ringing call and vice versa. A failed needed channel turns the run red
+so Agent O logs the incident and the next cron slot retries.
+
+Deliberately deterministic: no LLM, no Ollama. Network calls: the one
+to CallMeBot and the voice-note path (Edge TTS + Telegram Bot API).
+Reads only existing records (scorecard numbers, book package, review
+verdict, decrypted winner metadata).
 
 Web-safety rules (public repo, KDP):
   - the SPOKEN text may contain the book title (a private call to the
@@ -34,9 +45,12 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 from . import config as config_mod
@@ -46,9 +60,11 @@ from .status import today_ist
 CALL_ENDPOINT = "https://api.callmebot.com/call.php"          # GSM phone call
 TELEGRAM_ENDPOINT = "https://api.callmebot.com/start.php"      # Telegram voice call (free)
 VOICE_DEFAULT = "ta-IN-Standard-A"   # Google TTS Tamil voice (female)
+TG_API = "https://api.telegram.org"            # Bot API - the owner's own bot
+NOTE_VOICE_DEFAULT = "ta-IN-PallaviNeural"     # Edge neural Tamil voice (female)
 AGENT_NAME = "அக்ஷரா"                # the calling agent's persona: Akshara
 MAX_CHARS = 250                       # CallMeBot Telegram call cap is 256 chars
-SKIP_WINDOW_HOURS = 36               # a call already went out? don't re-call
+SKIP_WINDOW_HOURS = 36               # a delivery already went out? don't repeat
 
 
 def _status_dir() -> Path:
@@ -194,6 +210,23 @@ def _http_get(url: str, timeout: int = 30) -> tuple[int, str]:
         return resp.status, resp.read().decode("utf-8", "replace")
 
 
+def _http_post(url: str, data: bytes, headers: dict,
+               timeout: int = 90) -> tuple[int, str]:
+    """One POST (Telegram Bot API). Returns (HTTP status code, body).
+    The URL carries the bot token and the body the audio file; neither is
+    ever printed or logged. A 4xx/5xx answer (urllib raises HTTPError)
+    still carries the Bot API's JSON reply, so it is returned - not
+    raised - to keep the failure diagnosable (e.g. "Unauthorized", "chat
+    not found")."""
+    req = urllib.request.Request(url, data=data, headers=headers,
+                                 method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as err:          # 4xx/5xx with a JSON body
+        return err.code, err.read().decode("utf-8", "replace")
+
+
 def _classify_body(body: str) -> str | None:
     """Inspect the response body in memory for a skip marker. Returns a
     short, title-free reason string, or None when the call was placed.
@@ -288,6 +321,74 @@ def send_call_retrying(script: str, transport: str = "telegram",
     return results
 
 
+def _tts_mp3(text: str, voice: str, out_path: Path, tts_fn=None) -> Path:
+    """Render the briefing to an MP3 file. Default engine: edge-tts -
+    Microsoft Edge's online neural text-to-speech: free, no API key,
+    natural Tamil voices. The spoken text may contain the title; it
+    travels to the TTS endpoint exactly like it travels to CallMeBot
+    today, and it is never printed or logged. tts_fn lets the offline
+    tests inject a fake synthesizer."""
+    if tts_fn is not None:                       # offline tests inject here
+        tts_fn(text, voice, out_path)
+        return out_path
+    import asyncio
+    import edge_tts                               # installed on the runner
+    async def _run():
+        await edge_tts.Communicate(text, voice).save(str(out_path))
+    asyncio.run(_run())
+    return out_path
+
+
+def send_voice_note(script: str, token: str = "", chat_id: str = "",
+                    voice: str = NOTE_VOICE_DEFAULT, tts_fn=None,
+                    work_dir: str | None = None) -> dict:
+    """Deliver the briefing as a Telegram VOICE NOTE via Rajendran's own
+    bot (Bot API sendVoice - free forever, no congestion, no rate limit).
+    The MP3 is synthesized with Edge neural Tamil TTS and uploaded with
+    stdlib multipart only. Returns {ok, detail} with a short,
+    title-free detail string."""
+    if not token or not chat_id:
+        return {"ok": False,
+                "detail": "voice note skipped (TG_BOT_TOKEN / TG_CHAT_ID missing)"}
+    work = Path(work_dir or tempfile.gettempdir())
+    work.mkdir(parents=True, exist_ok=True)
+    audio = work / f"akshara-note-{uuid.uuid4().hex}.mp3"
+    try:
+        _tts_mp3(script, voice, audio, tts_fn=tts_fn)
+        if not audio.exists() or audio.stat().st_size == 0:
+            return {"ok": False,
+                    "detail": "voice note failed (TTS produced no audio)"}
+        boundary = "akshara-" + uuid.uuid4().hex
+        body = bytearray()
+        body += (f"--{boundary}\r\n"
+                 'Content-Disposition: form-data; name="chat_id"\r\n'
+                 f"\r\n{chat_id}\r\n").encode("utf-8")
+        body += (f"--{boundary}\r\n"
+                 'Content-Disposition: form-data; name="voice"; '
+                 'filename="akshara.mp3"\r\n'
+                 "Content-Type: audio/mpeg\r\n\r\n").encode("utf-8")
+        body += audio.read_bytes()
+        body += f"\r\n--{boundary}--\r\n".encode("utf-8")
+        url = f"{TG_API}/bot{token}/sendVoice"
+        code, resp = _http_post(
+            url, bytes(body),
+            {"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            payload = json.loads(resp)
+        except ValueError:
+            payload = {}
+        if code == 200 and payload.get("ok"):
+            return {"ok": True,
+                    "detail": "voice note delivered by the Telegram bot"}
+        reason = str(payload.get("description", f"HTTP {code}"))[:120]
+        return {"ok": False, "detail": f"voice note rejected ({reason})"}
+    except Exception as exc:  # noqa: BLE001 - report any transport error
+        return {"ok": False,
+                "detail": f"voice note failed ({type(exc).__name__})"}
+    finally:
+        audio.unlink(missing_ok=True)
+
+
 def log_call(st: dict, ok: bool, chars: int,
              transport: str = "telegram", detail: str = "") -> Path:
     """Append the title-free call record (week, outcome, counts only).
@@ -304,8 +405,12 @@ def log_call(st: dict, ok: bool, chars: int,
     return path
 
 
-def _last_call_age_hours() -> float | None:
-    """Hours since the last SUCCESSFUL call, or None if there never was one."""
+def _last_ok_age_hours(channel: str = "call") -> float | None:
+    """Hours since the last SUCCESSFUL delivery on a channel, or None if
+    there never was one. channel='call' -> the ringing-call records
+    (transport != 'voice-note'); channel='note' -> the voice-note records
+    (transport == 'voice-note'). Keeping the windows separate means a
+    delivered note never blocks the ringing call and vice versa."""
     path = _call_log()
     if not path.exists():
         return None
@@ -315,16 +420,29 @@ def _last_call_age_hours() -> float | None:
             rec = json.loads(line)
         except (ValueError, TypeError):
             continue
-        if rec.get("ok"):
-            ts = str(rec.get("ts", ""))
-            try:
-                last_ok = _dt.datetime.fromisoformat(ts)
-            except ValueError:
-                continue
+        if not rec.get("ok"):
+            continue
+        is_note = str(rec.get("transport", "")) == "voice-note"
+        if (channel == "note") != is_note:
+            continue
+        try:
+            last_ok = _dt.datetime.fromisoformat(str(rec.get("ts", "")))
+        except ValueError:
+            continue
     if last_ok is None:
         return None
     now = _dt.datetime.now(_dt.timezone.utc)
     return (now - last_ok).total_seconds() / 3600
+
+
+def _last_call_age_hours() -> float | None:
+    """Hours since the last SUCCESSFUL ringing call, or None."""
+    return _last_ok_age_hours("call")
+
+
+def _last_note_age_hours() -> float | None:
+    """Hours since the last SUCCESSFUL voice note, or None."""
+    return _last_ok_age_hours("note")
 
 
 def main() -> int:
@@ -339,6 +457,9 @@ def main() -> int:
     phone = os.environ.get("CALLMEBOT_PHONE", "").strip()
     apikey = os.environ.get("CALLMEBOT_APIKEY", "").strip()
     voice = os.environ.get("CALL_TTS_VOICE", VOICE_DEFAULT).strip()
+    note_token = os.environ.get("TG_BOT_TOKEN", "").strip()
+    note_chat = os.environ.get("TG_CHAT_ID", "").strip()
+    note_voice = os.environ.get("CALL_NOTE_VOICE", NOTE_VOICE_DEFAULT).strip()
     dry = os.environ.get("CALL_DRY_RUN", "") == "1"
     force = os.environ.get("CALL_FORCE", "") == "1"
 
@@ -348,6 +469,9 @@ def main() -> int:
     if dry:
         print("dry run: call not placed, nothing logged")
         return 0
+
+    # channel 1 - the ringing call (best-effort, free tier)
+    call_wanted = transport in ("telegram", "both", "gsm")
     if transport in ("telegram", "both") and not user:
         print("CALLMEBOT_USER missing (your Telegram @username or +91 number) "
               "- Telegram call skipped")
@@ -356,30 +480,70 @@ def main() -> int:
               "authorize once via t.me/CallMeBot_API, then add repo secret "
               "CALLMEBOT_USER (@your-username). No APIKEY needed for "
               "Telegram calls.")
-        if transport == "telegram":
-            return 0  # not a failure: the factory keeps running without the call
     if transport in ("gsm", "both") and (not phone or not apikey):
         print("CALLMEBOT_PHONE / CALLMEBOT_APIKEY missing - GSM call skipped "
               "(the paid GSM fallback needs both)")
-        if transport == "gsm":
-            return 0
-    if not force:
-        age = _last_call_age_hours()
-        if age is not None and age < SKIP_WINDOW_HOURS:
-            print(f"a call already went out {age:.1f}h ago - skipping")
-            return 0
+    if transport == "telegram" and not user:
+        call_wanted = False
+    if transport == "gsm" and (not phone or not apikey):
+        call_wanted = False
+    if transport == "both" and not user and not (phone and apikey):
+        call_wanted = False
 
-    results = send_call_retrying(script, transport=transport, user=user,
-                                 phone=phone, apikey=apikey, voice=voice)
-    for r in results:
-        print(f"[{r['transport']}] {r['detail']}")  # outcome only, never the script
-    ok = any(r["ok"] for r in results)
-    detail = next((r["detail"] for r in results if r["ok"]),
-                  results[0]["detail"] if results else "")
-    transport_str = "+".join(r["transport"] for r in results if r["ok"]) or transport
-    path = log_call(st, ok, len(script), transport=transport_str, detail=detail)
-    print(f"call log: {path.name}")
-    return 0 if ok else 1
+    # channel 2 - the Telegram voice note (guaranteed, free forever)
+    note_wanted = bool(note_token and note_chat)
+
+    call_age = _last_call_age_hours()
+    note_age = _last_note_age_hours()
+    call_due = force or call_age is None or call_age >= SKIP_WINDOW_HOURS
+    note_due = force or note_age is None or note_age >= SKIP_WINDOW_HOURS
+    if not call_due and not note_due:
+        print(f"a call ({call_age:.1f}h ago) and a voice note ({note_age:.1f}h "
+              f"ago) already went out within {SKIP_WINDOW_HOURS}h - skipping")
+        return 0
+
+    exit_code = 0
+    if call_due:
+        if call_wanted:
+            results = send_call_retrying(script, transport=transport, user=user,
+                                         phone=phone, apikey=apikey, voice=voice)
+            for r in results:
+                print(f"[{r['transport']}] {r['detail']}")  # outcome only, never the script
+            ok = any(r["ok"] for r in results)
+            detail = next((r["detail"] for r in results if r["ok"]),
+                          results[0]["detail"] if results else "")
+            transport_str = "+".join(r["transport"] for r in results
+                                     if r["ok"]) or transport
+            path = log_call(st, ok, len(script), transport=transport_str,
+                            detail=detail)
+            print(f"call log: {path.name}")
+            if not ok:
+                exit_code = 1  # red run -> Agent O incident -> next slot retries
+        else:
+            print("ringing call skipped (no credentials for the selected "
+                  "transport)")
+    else:
+        print(f"ringing call already went out {call_age:.1f}h ago - skipping")
+
+    if note_due:
+        if note_wanted:
+            note = send_voice_note(script, token=note_token, chat_id=note_chat,
+                                   voice=note_voice)
+            print(f"[voice-note] {note['detail']}")
+            path = log_call(st, note["ok"], len(script),
+                            transport="voice-note", detail=note["detail"])
+            print(f"call log: {path.name}")
+            if not note["ok"]:
+                exit_code = 1
+        else:
+            print("TG_BOT_TOKEN / TG_CHAT_ID missing - voice note skipped "
+                  "(one-time free setup: in Telegram message @BotFather "
+                  "/newbot, add secret TG_BOT_TOKEN; open your bot's chat, "
+                  "press Start, get your chat id from @userinfobot, add "
+                  "secret TG_CHAT_ID)")
+    else:
+        print(f"voice note already delivered {note_age:.1f}h ago - skipping")
+    return exit_code
 
 
 if __name__ == "__main__":
