@@ -781,8 +781,88 @@ def test_voice_note(tmp: Path) -> None:
         assert "ஹலோ" not in raw and "ID3" not in raw, \
             "the call log must stay title-free and audio-free"
         assert '"transport": "voice-note"' in raw
-        print("voice note: Edge neural TTS + Telegram Bot API + separate "
-              "36h window OK")
+
+        # 6) v1.44 resilience: edge-tts crashes with the live-observed
+        #    bare ValueError on the FIRST try and succeeds on the retry
+        import types
+        calls = {"n": 0}
+        class _Comm:
+            def __init__(self, text, voice):
+                self._t, self._v = text, voice
+            async def save(self, path):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise ValueError(
+                        "Expecting value: line 1 column 1 (char 0)")
+                Path(path).write_bytes(b"ID3 edge ok")
+        fake_edge = types.ModuleType("edge_tts")
+        fake_edge.Communicate = _Comm
+        mp3 = tmp / "tts-retry.mp3"
+        sys.modules["edge_tts"] = fake_edge
+        try:
+            out = wc._tts_mp3("ஹலோ பாஸ்", "ta-IN-PallaviNeural", mp3)
+            assert out == mp3 and mp3.read_bytes() == b"ID3 edge ok"
+            assert calls["n"] == 2, "edge-tts must get exactly 2 tries"
+        finally:
+            del sys.modules["edge_tts"]
+
+        # 7) edge-tts keeps failing -> the FREE gTTS Tamil fallback
+        #    renders the note (fake gtts module; no network)
+        class _CommBroken:
+            def __init__(self, text, voice):
+                pass
+            async def save(self, path):
+                raise ValueError("Expecting value: line 1 column 1 (char 0)")
+        fake_edge2 = types.ModuleType("edge_tts")
+        fake_edge2.Communicate = _CommBroken
+        gtts_seen = {}
+        class _gTTS:
+            def __init__(self, text, lang):
+                gtts_seen["text"], gtts_seen["lang"] = text, lang
+            def save(self, path):
+                Path(path).write_bytes(b"ID3 gtts ok")
+        fake_gtts = types.ModuleType("gtts")
+        fake_gtts.gTTS = _gTTS
+        mp3b = tmp / "tts-fallback.mp3"
+        sys.modules["edge_tts"] = fake_edge2
+        sys.modules["gtts"] = fake_gtts
+        try:
+            out = wc._tts_mp3("ஹலோ பாஸ்", "ta-IN-PallaviNeural", mp3b)
+            assert out == mp3b and mp3b.read_bytes() == b"ID3 gtts ok"
+            assert gtts_seen["lang"] == "ta" \
+                and gtts_seen["text"] == "ஹலோ பாஸ்", gtts_seen
+        finally:
+            del sys.modules["edge_tts"]
+            del sys.modules["gtts"]
+
+        # 8) every engine fails -> the failure detail now carries the
+        #    SHORT SAFE reason (title-free) so breakage is diagnosable;
+        #    nothing is posted to Telegram
+        class _gTTSBroken:
+            def __init__(self, text, lang):
+                pass
+            def save(self, path):
+                raise OSError("gtts endpoint unreachable")
+        fake_gtts_broken = types.ModuleType("gtts")
+        fake_gtts_broken.gTTS = _gTTSBroken
+        sys.modules["edge_tts"] = fake_edge2
+        sys.modules["gtts"] = fake_gtts_broken
+        posts.clear()
+        try:
+            r = wc.send_voice_note("ஹலோ பாஸ் ஸ்கோர் 80", token="123:ABC",
+                                   chat_id="555", work_dir=str(tmp))
+            assert not r["ok"], r
+            assert "ValueError" in r["detail"] \
+                and "Expecting value" in r["detail"], r
+            assert "ஹலோ" not in r["detail"], "the reason must stay title-free"
+            assert posts == [], "nothing must be posted when TTS fails"
+        finally:
+            del sys.modules["edge_tts"]
+            del sys.modules["gtts"]
+        raw = (tmp / "status" / "call-log.jsonl").read_text(encoding="utf-8")
+        assert "ஹலோ" not in raw, "the call log must stay title-free"
+        print("voice note: Edge neural TTS + retry + gTTS fallback + safe "
+              "failure detail OK")
 
 
 def test_own_ring(tmp: Path) -> None:
