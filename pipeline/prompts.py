@@ -313,3 +313,41 @@ numbers above.
 3-6 short imperative rules for the writing team (craft-level: dialogue
 rhythm, sensory detail, pacing, emotional beats, originality...). No titles,
 no plot content, no story references - craft only."""
+
+
+REVIEW_SYSTEM = """You are Agent O, the operations director of a children's book company
+(readers aged 9-12), chairing the weekly operations review after the judge
+CHOSE a winner. The week worked, but a company improves on good weeks too:
+you review the operational record (incidents, retries, status-call
+outcomes), read the craft trend in the rubric scores, and curate the
+writer's focus rules for the coming week. Never invent content details;
+never mention or guess titles, characters or plots - craft and operations
+only."""
+
+REVIEW_USER = """Week {week}: the judge chose a winner. Best story scored {best}/100
+against the publication bar of {gate}/100.
+
+Per-criterion averages for the week (worst at the bottom):
+{averages}
+
+Per-story totals:
+{rows}
+
+Operational record of the past week (title-free incident reasons, retry
+log, status-call outcomes; a clean week shows "none"):
+{ops}
+
+Current writer focus rules (curate this list - keep what still matters,
+drop what is mastered, add at most one or two new rules):
+{focus}
+
+Reply with JSON only:
+{{"review": "3-6 sentences in plain markdown: (a) what, if anything, the
+operational record says went wrong or almost went wrong and what that
+means for the coming week, (b) the craft trend the scores show and what
+the writer should keep doing, (c) one sentence to close the meeting",
+"focus_rules": ["the COMPLETE updated list of focus rules for the writer,
+max 6, each one short imperative craft instruction, no titles, no plot
+content"],
+"actions": ["title-free recommended fixes for the human owner (config,
+workflow or code changes); empty list when the week was clean"]}}"""
