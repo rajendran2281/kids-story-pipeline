@@ -22,22 +22,63 @@ name: Sunday Status Call
 #   4. Repo Settings > Secrets: secret CALLMEBOT_USER = @your-username
 #      (optional, paid GSM fallback: secrets CALLMEBOT_PHONE +
 #       CALLMEBOT_APIKEY, and variable CALL_TRANSPORT = gsm)
+# One-time setup for the GUARANTEED voice note (v1.42, free forever):
+#   5. In Telegram message @BotFather -> /newbot -> name it (e.g.
+#      "Akshara") -> copy the bot token -> repo secret TG_BOT_TOKEN.
+#   6. Open YOUR new bot's chat in Telegram and press Start (bots
+#      cannot message a user who never started the chat).
+#   7. Message @userinfobot once -> it replies your numeric chat id ->
+#      repo secret TG_CHAT_ID.
+#      Akshara's briefing then arrives as a neural-Tamil VOICE NOTE
+#      every Sunday evening, free, no congestion, no rate limit.
 # Skip-detection (v1.38): CallMeBot answers HTTP 200 even when it skips
 # the call ("FLOOD - too many users", "user not authorized"). The
 # module inspects the response body in memory (never printed) and
 # treats a skipped call as FAILED: this run turns red, Agent O logs the
-# incident, and the Monday 07:30 IST backstop retries (the 36h window
-# only blocks a retry after a SUCCESSFUL call).
+# incident, and the next cron slot retries (the 36h window only blocks
+# a retry after a SUCCESSFUL call).
 # Queue-detection + in-run retries (v1.40): "Line is busy (call
 # queued)" also means NO guaranteed ring - it is treated as failed too,
 # and the run itself retries up to 3 tries, 70s apart (free tier:
 # 1 call / 65s) when the answer is FLOOD / queued / skipped. The
 # title-free outcome detail is stored in data/status/call-log.jsonl.
-# Without the secrets the workflow skips politely in ~1 minute - the
+# Free-call odds multiplied (v1.42): extra Sunday-evening cron slots
+# (20:00 / 20:33 / 21:06 / 21:39 / 22:12 IST) give the free tier up to
+# 15 chances across the evening (public repo = free Actions minutes).
+# Each channel keeps its OWN 36h success window, so the first
+# successful call stops the rest and a delivered voice note never
+# blocks the ringing call. A manual workflow_dispatch (test call
+# whenever the owner requests) forces BOTH channels.
+# Own ring first (v1.43): Akshara's OWN Telegram account places the
+# call directly (Telethon StringSession + NTgCalls media engine) - no
+# shared free tier, so no FLOOD and no queue. One-time setup:
+#   8. Spare SIM -> second Telegram account for Akshara (e.g.
+#      @akshara_calls); save it as a contact on the owner's phone and
+#      exchange a few messages between the accounts (warm-up).
+#   9. Log into my.telegram.org AS AKSHARA -> api_id + api_hash ->
+#      secrets AKSHARA_API_ID + AKSHARA_API_HASH.
+#  10. On any PC: python3 -c "from telethon.sync import TelegramClient;
+#      from telethon.sessions import StringSession; api_id=YOUR_ID;
+#      api_hash='YOUR_HASH'; with TelegramClient(StringSession(),
+#      api_id, api_hash) as c: print(StringSession.save(c.session))"
+#      -> Akshara's number + the login code her SIM receives -> the
+#      printed string -> secret AKSHARA_SESSION (never print it again).
+#  11. Secret AKSHARA_TARGET = the owner's numeric Telegram id (same
+#      number as TG_CHAT_ID).
+# The own ring runs FIRST: on success it satisfies the 36h "call" window
+# and the CallMeBot steps below skip automatically (CallMeBot demotes
+# to backup); on failure it turns red, Agent O logs the incident, and
+# the next cron slot retries. Without AKSHARA_SESSION the step skips in
+# seconds and CallMeBot keeps the ring duty.
+# Without any secrets the workflow skips politely in ~1 minute - the
 # factory keeps running.
 on:
   schedule:
     - cron: "30 14 * * 0"   # Sunday 20:00 IST (book built; verdict at 23:30 IST)
+    - cron: "3 15 * * 0"    # Sunday 20:33 IST - free-tier retry slot
+    - cron: "36 15 * * 0"   # Sunday 21:06 IST - free-tier retry slot
+    - cron: "9 16 * * 0"    # Sunday 21:39 IST - free-tier retry slot
+    - cron: "42 16 * * 0"   # Sunday 22:12 IST - free-tier retry slot
     - cron: "0 2 * * 1"     # Monday 07:30 IST safety net (skips if Sunday called)
   workflow_dispatch:
     inputs:
@@ -56,29 +97,39 @@ concurrency:
 jobs:
   call:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Guard - call secrets present?
+      - name: Guard - call or voice-note secrets present?
         id: guard
         env:
           CALL_TRANSPORT: ${{ vars.CALL_TRANSPORT || 'telegram' }}
           CALLMEBOT_USER: ${{ secrets.CALLMEBOT_USER }}
           CALLMEBOT_PHONE: ${{ secrets.CALLMEBOT_PHONE }}
           CALLMEBOT_APIKEY: ${{ secrets.CALLMEBOT_APIKEY }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          AKSHARA_SESSION: ${{ secrets.AKSHARA_SESSION }}
         run: |
-          MISSING=0
-          if [ "$CALL_TRANSPORT" = "telegram" ] && [ -z "$CALLMEBOT_USER" ]; then MISSING=1; fi
-          if [ "$CALL_TRANSPORT" = "gsm" ] && { [ -z "$CALLMEBOT_PHONE" ] || [ -z "$CALLMEBOT_APIKEY" ]; }; then MISSING=1; fi
-          if [ "$CALL_TRANSPORT" = "both" ] && { [ -z "$CALLMEBOT_USER" ] || [ -z "$CALLMEBOT_PHONE" ] || [ -z "$CALLMEBOT_APIKEY" ]; }; then MISSING=1; fi
-          if [ "$MISSING" = "1" ]; then
-            echo "Call secrets missing for transport '$CALL_TRANSPORT' - call skipped. One-time setup (free Telegram call):"
-            echo "  1. Install Telegram and sign in"
-            echo "  2. Settings > Privacy and Security > Calls > Everybody"
-            echo "  3. Authorize once: open t.me/CallMeBot_API in Telegram and allow the bot"
-            echo "  4. Repo secret: CALLMEBOT_USER = @your-username (no APIKEY needed for Telegram calls)"
-            echo "  (paid GSM fallback instead: secrets CALLMEBOT_PHONE + CALLMEBOT_APIKEY, variable CALL_TRANSPORT = gsm)"
+          CALL_MISSING=0
+          if [ "$CALL_TRANSPORT" = "telegram" ] && [ -z "$CALLMEBOT_USER" ]; then CALL_MISSING=1; fi
+          if [ "$CALL_TRANSPORT" = "gsm" ] && { [ -z "$CALLMEBOT_PHONE" ] || [ -z "$CALLMEBOT_APIKEY" ]; }; then CALL_MISSING=1; fi
+          if [ "$CALL_TRANSPORT" = "both" ] && { [ -z "$CALLMEBOT_USER" ] || [ -z "$CALLMEBOT_PHONE" ] || [ -z "$CALLMEBOT_APIKEY" ]; }; then CALL_MISSING=1; fi
+          NOTE_MISSING=0
+          if [ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then NOTE_MISSING=1; fi
+          if [ "$CALL_MISSING" = "1" ] && [ "$NOTE_MISSING" = "1" ] && [ -z "$AKSHARA_SESSION" ]; then
+            echo "No CallMeBot, no voice-note and no own-ring secrets - every channel skipped. One-time setup (free):"
+            echo "  Call: 1. Install Telegram and sign in"
+            echo "  Call: 2. Settings > Privacy and Security > Calls > Everybody"
+            echo "  Call: 3. Authorize once: open t.me/CallMeBot_API in Telegram and allow the bot"
+            echo "  Call: 4. Repo secret: CALLMEBOT_USER = @your-username (no APIKEY needed for Telegram calls)"
+            echo "  Note: 5. Message @BotFather -> /newbot -> copy the token -> secret TG_BOT_TOKEN"
+            echo "  Note: 6. Open your new bot's chat and press Start (bots cannot message you first)"
+            echo "  Note: 7. Message @userinfobot -> copy your chat id -> secret TG_CHAT_ID"
+            echo "  Own:  8. Spare SIM -> Telegram account for Akshara; secrets AKSHARA_SESSION,"
+            echo "  Own:     AKSHARA_API_ID, AKSHARA_API_HASH, AKSHARA_TARGET (see ownring.py header)"
+            echo "  (paid GSM fallback instead of the call: secrets CALLMEBOT_PHONE + CALLMEBOT_APIKEY, variable CALL_TRANSPORT = gsm)"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -87,11 +138,31 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install pipeline (core only)
+      - name: Install pipeline (core + Edge TTS for the voice note)
         if: steps.guard.outputs.skip != 'true'
-        run: pip install -r requirements-min.txt
+        run: pip install -r requirements-min.txt edge-tts
 
-      - name: Place the Tamil status call
+      - name: Place the OWN Telegram ring (Akshara calls directly, no queue)
+        id: ownring
+        if: steps.guard.outputs.skip != 'true'
+        continue-on-error: true
+        env:
+          AKSHARA_SESSION: ${{ secrets.AKSHARA_SESSION }}
+          AKSHARA_API_ID: ${{ secrets.AKSHARA_API_ID }}
+          AKSHARA_API_HASH: ${{ secrets.AKSHARA_API_HASH }}
+          AKSHARA_TARGET: ${{ secrets.AKSHARA_TARGET }}
+          CALL_NOTE_VOICE: ${{ vars.CALL_NOTE_VOICE }}
+          CALL_DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          CALL_FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
+        run: |
+          if [ -n "$AKSHARA_SESSION" ]; then
+            pip install -q "telethon>=1.28,<2" "py-tgcalls==3.0.1"
+            python3 -m pipeline.ownring
+          else
+            echo "AKSHARA_SESSION missing - own ring skipped (v1.43 one-time setup pending; CallMeBot keeps the ring duty)"
+          fi
+
+      - name: Place the CallMeBot Tamil status call and send the voice note
         if: steps.guard.outputs.skip != 'true'
         env:
           CALL_TRANSPORT: ${{ vars.CALL_TRANSPORT || 'telegram' }}
@@ -100,6 +171,9 @@ jobs:
           CALLMEBOT_APIKEY: ${{ secrets.CALLMEBOT_APIKEY }}
           STORY_KEY: ${{ secrets.STORY_KEY }}
           CALL_TTS_VOICE: ${{ vars.CALL_TTS_VOICE }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          CALL_NOTE_VOICE: ${{ vars.CALL_NOTE_VOICE }}
           CALL_DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
           CALL_FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
         run: python3 -m pipeline.weeklycall
