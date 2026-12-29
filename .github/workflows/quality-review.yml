@@ -1,13 +1,19 @@
-name: Quality Post-Mortem
+name: Agent O Weekly Review
 
-# Agent O's root-cause meeting with the writer (v1.33). Runs only when the
-# judge REFUSED the week (no story reached the publication bar): it analyzes
-# the week's scorecard numbers, writes postmortem-<week>.md, and updates
-# data/quality/FOCUS.md - the editorial focus the Writer injects into every
-# outline for the coming week. On normal weeks the guard skips in ~1 minute.
-# Sunday 13:13 IST is after the judge's Saturday run AND its Sunday 09:00 IST
-# backstop; the Monday 07:43 IST safety net still finds the same refused week
-# because the post-mortem works off the LATEST scorecard (ISO-flip safe).
+# Agent O's weekly meeting (v1.41): EVERY week gets analyzed now.
+#   - refused week (no winner)  -> the root-cause post-mortem (v1.33):
+#     data/quality/postmortem-<week>.md
+#   - winning week              -> the ops review (v1.41): discuss the
+#     incidents, retries and status-call outcomes of the week, read the
+#     craft trend in the scores, curate the writer rules:
+#     data/quality/review-<week>.md (+ recommended actions for the owner)
+# Either way data/quality/FOCUS.md (the editorial focus the Writer
+# injects into every outline) is refreshed, and a title-free summary is
+# appended to data/status/orchestrator-log.jsonl. The guard skips in ~1
+# minute when the week was already analyzed.
+# Sunday 13:13 IST is after the judge's Saturday run AND its Sunday 09:00
+# IST backstop; the Monday 07:43 IST safety net still finds the same week
+# because the review works off the LATEST scorecard (ISO-flip safe).
 on:
   schedule:
     - cron: "43 7 * * 0"   # 13:13 IST Sunday (after judge + backstop)
@@ -15,34 +21,42 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: write          # commit the post-mortem + FOCUS.md
+  contents: write          # commit the review + FOCUS.md
 
 concurrency:
-  group: postmortem
+  group: quality-review
   cancel-in-progress: false
 
 jobs:
-  postmortem:
+  review:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: Skip if the week has a winner or was already analyzed
+      - name: Skip if the week was already analyzed
         id: guard
         run: |
           LATEST=$(ls data/quality/week-*.json 2>/dev/null | sort | tail -1 || true)
           if [ -z "$LATEST" ]; then
             echo "no weekly scorecards yet; nothing to analyze"
             echo "skip=true" >> "$GITHUB_OUTPUT"
-          elif grep -q '"winner": "story' "$LATEST"; then
-            echo "the latest week has a winner - no post-mortem needed"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             WEEK=$(basename "$LATEST" .json); WEEK="${WEEK#week-}"
-            if [ -f "data/quality/postmortem-${WEEK}.md" ]; then
-              echo "week ${WEEK} already analyzed"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
+            if grep -q '"winner": "story' "$LATEST"; then
+              if [ -f "data/quality/review-${WEEK}.md" ]; then
+                echo "week ${WEEK} already reviewed"
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "week ${WEEK} has a winner -> Agent O ops review"
+              fi
+            else
+              if [ -f "data/quality/postmortem-${WEEK}.md" ]; then
+                echo "week ${WEEK} already analyzed"
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "week ${WEEK} was refused -> Agent O post-mortem"
+              fi
             fi
           fi
 
@@ -73,29 +87,35 @@ jobs:
           curl -sf http://localhost:11434/api/tags >/dev/null || { cat /tmp/ollama.log; exit 1; }
           ollama pull "$OLLAMA_MODEL"
 
-      - name: Agent O root-cause meeting with the writer
+      - name: Agent O weekly meeting (review or post-mortem)
         if: steps.guard.outputs.skip != 'true'
         env:
           OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL || 'llama3.1:8b' }}
           QUALITY_WINNER_GATE: ${{ vars.QUALITY_WINNER_GATE }}
         run: python run_agent.py postmortem
 
-      - name: Commit the post-mortem and the writer focus
+      - name: Commit the review and the writer focus
         if: steps.guard.outputs.skip != 'true'
         run: |
           git config user.name "story-pipeline-bot"
           git config user.email "actions@users.noreply.github.com"
-          git add data/quality/ || true
+          git pull --rebase --autostash || true
+          git add data/quality/ data/status/ || true
           if git diff --cached --quiet; then
             echo "nothing new to commit"
           else
-            git commit -m "agent-o: quality post-mortem + writer focus [skip ci]"
-            git push
+            git commit -m "agent-o: weekly review + writer focus [skip ci]"
+            for i in 1 2 3; do
+              if git push; then break; fi
+              echo "push rejected - pulling and retrying"
+              git pull --rebase --autostash || true
+              sleep 20
+            done
           fi
 
-      - name: Show the post-mortem
+      - name: Show the analysis
         if: steps.guard.outputs.skip != 'true'
-        run: cat data/quality/postmortem-*.md 2>/dev/null || true
+        run: cat data/quality/review-*.md data/quality/postmortem-*.md 2>/dev/null || true
 
       - name: Report the failure to Agent O (incident log)
         if: failure()
@@ -103,7 +123,7 @@ jobs:
           set -u
           REASON=$(grep -hiE "error|timeout|exception|failed|refused|reset|cancelled|traceback|space" data/logs/pipeline.log 2>/dev/null | tail -n 4 | tr '\n' ' ' | cut -c1-300)
           [ -n "$REASON" ] || REASON="workflow failed before any pipeline log line matched"
-          python3 pipeline/status.py log --agent O --workflow "Quality Post-Mortem" \
+          python3 pipeline/status.py log --agent O --workflow "Agent O Weekly Review" \
             --reason "$REASON" \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true
           git config user.name "story-pipeline-bot"
@@ -111,6 +131,6 @@ jobs:
           git add data/status/ || true
           if ! git diff --cached --quiet; then
             git pull --rebase --autostash || true
-            git commit -m "agent-o: incident logged for Quality Post-Mortem [skip ci]"
+            git commit -m "agent-o: incident logged for Agent O Weekly Review [skip ci]"
             git push || true
           fi
