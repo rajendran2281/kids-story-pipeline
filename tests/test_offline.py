@@ -694,6 +694,191 @@ def test_weekly_call(tmp: Path) -> None:
               "briefings + title-free log + 36h window OK")
 
 
+def test_voice_note(tmp: Path) -> None:
+    """v1.42 guaranteed channel: the briefing is rendered to an MP3
+    (Edge neural Tamil TTS - a fake synthesizer is injected) and
+    delivered as a Telegram voice note via the owner's own bot (stdlib
+    multipart, _http_post is patched). Missing credentials skip
+    politely, a TTS or Telegram failure is reported title-free, and the
+    note keeps its OWN 36h success window - separate from the ringing
+    call's."""
+    from pipeline import weeklycall as wc
+
+    with patch.dict("os.environ", {"PIPELINE_DATA_DIR": str(tmp)}):
+        # 1) happy path: TTS renders, Telegram accepts
+        tts_calls = []
+        def fake_tts(text, voice, out_path):
+            tts_calls.append((text, voice))
+            Path(out_path).write_bytes(b"ID3 fakemp3 " + text.encode("utf-8"))
+        posts = []
+        def fake_post(url, data, headers, timeout=90):
+            posts.append((url, data, headers))
+            return 200, json.dumps({"ok": True, "result": {"message_id": 7}})
+        orig_post = wc._http_post
+        wc._http_post = fake_post
+        try:
+            r = wc.send_voice_note("ஹலோ பாஸ், அக்ஷரா பேசுறேன்! ஸ்கோர் 80.",
+                                   token="123:ABC", chat_id="555",
+                                   voice="ta-IN-PallaviNeural",
+                                   tts_fn=fake_tts, work_dir=str(tmp))
+            assert r["ok"] and "delivered" in r["detail"], r
+        finally:
+            wc._http_post = orig_post
+        assert len(tts_calls) == 1 \
+            and tts_calls[0][1] == "ta-IN-PallaviNeural", tts_calls
+        url, data, headers = posts[0]
+        assert url == "https://api.telegram.org/bot123:ABC/sendVoice", url
+        body = data.decode("utf-8", "replace")
+        assert 'name="chat_id"' in body and "555" in body, \
+            "the chat id must reach the Bot API"
+        assert "ID3 fakemp3" in body, "the synthesized audio must be uploaded"
+        assert "multipart/form-data" in headers["Content-Type"], headers
+        assert not list(tmp.glob("akshara-note-*.mp3")), \
+            "the temp audio file must be cleaned up"
+
+        # 2) Telegram rejects (e.g. the user never pressed Start) ->
+        #    failed with a title-free, diagnosable reason
+        def fake_post_reject(url, data, headers, timeout=90):
+            return 403, json.dumps({"ok": False,
+                                    "description":
+                                    "Forbidden: bot can't initiate conversation"})
+        wc._http_post = fake_post_reject
+        try:
+            r = wc.send_voice_note("ஹலோ பாஸ்", token="123:ABC", chat_id="555",
+                                   tts_fn=fake_tts, work_dir=str(tmp))
+            assert not r["ok"] and "Forbidden" in r["detail"], r
+        finally:
+            wc._http_post = orig_post
+
+        # 3) TTS produced no audio -> fail WITHOUT posting anything
+        posts.clear()
+        r = wc.send_voice_note("ஹலோ", token="123:ABC", chat_id="555",
+                               tts_fn=lambda t, v, p: None, work_dir=str(tmp))
+        assert not r["ok"] and "no audio" in r["detail"], r
+        assert posts == [], "nothing must be posted when TTS fails"
+
+        # 4) missing credentials -> polite skip, no TTS call, no post
+        tts_calls.clear()
+        r = wc.send_voice_note("ஹலோ", tts_fn=fake_tts, work_dir=str(tmp))
+        assert not r["ok"] and "missing" in r["detail"], r
+        assert tts_calls == [] and posts == []
+
+        # 5) the note window is SEPARATE from the ringing call window
+        st = {"week": "2026-W52", "outcome": "winner-book", "verdict": None}
+        wc.log_call(st, True, 180, transport="voice-note",
+                    detail="voice note delivered by the Telegram bot")
+        assert wc._last_note_age_hours() is not None \
+            and wc._last_note_age_hours() < wc.SKIP_WINDOW_HOURS
+        assert wc._last_call_age_hours() is None, \
+            "a delivered voice note must NOT count as a placed call"
+        wc.log_call(st, True, 180, transport="telegram",
+                    detail="call accepted (call placed)")
+        assert wc._last_call_age_hours() is not None \
+            and wc._last_call_age_hours() < wc.SKIP_WINDOW_HOURS
+        assert wc._last_note_age_hours() is not None \
+            and wc._last_note_age_hours() < wc.SKIP_WINDOW_HOURS
+        raw = (tmp / "status" / "call-log.jsonl").read_text(encoding="utf-8")
+        assert "ஹலோ" not in raw and "ID3" not in raw, \
+            "the call log must stay title-free and audio-free"
+        assert '"transport": "voice-note"' in raw
+        print("voice note: Edge neural TTS + Telegram Bot API + separate "
+              "36h window OK")
+
+
+def test_own_ring(tmp: Path) -> None:
+    """v1.43 own Telegram ring: Akshara's own account calls the owner
+    directly (Telethon + NTgCalls). The real engine does network I/O, so
+    the test injects a fake engine and a fake TTS; the module under test
+    is the window logic, the credential guard, the engine wiring and the
+    title-free call log. A successful own-ring must satisfy the shared
+    "call" window so CallMeBot demotes to backup."""
+    from pipeline import ownring as orng
+    from pipeline import weeklycall as wc
+
+    env = {"PIPELINE_DATA_DIR": str(tmp),
+           "AKSHARA_SESSION": "session-string",
+           "AKSHARA_API_ID": "12345",
+           "AKSHARA_API_HASH": "abcdef",
+           "AKSHARA_TARGET": "998877"}
+    with patch.dict("os.environ", env):
+        # 0) missing secrets -> polite skip, no engine call, no log
+        with patch.dict("os.environ", {"AKSHARA_SESSION": "",
+                                       "AKSHARA_API_ID": "",
+                                       "AKSHARA_API_HASH": "",
+                                       "AKSHARA_TARGET": ""}):
+            assert orng.main() == 0, "missing credentials must skip politely"
+            assert not (tmp / "status" / "call-log.jsonl").exists()
+
+        engine_calls = []
+        def fake_engine(mp3, target, api_id, api_hash, session):
+            # the file must exist AT CALL TIME (main() cleans it afterwards)
+            assert mp3.exists() and mp3.stat().st_size > 0, \
+                "the engine must receive a synthesized audio file"
+            engine_calls.append((mp3, target, api_id, api_hash, session))
+            return {"ok": True,
+                    "detail": "own ring delivered (answered, briefing played)"}
+        orig_engine = orng._ring_engine
+        orig_tts = orng._tts_engine
+        def fake_tts(script, voice, out_path):
+            Path(out_path).write_bytes(b"ID3 akshara-fake")
+            return out_path
+        orng._ring_engine = fake_engine
+        orng._tts_engine = fake_tts
+        try:
+            # 1) happy path: ring placed, engine gets the synthesized MP3
+            rc = orng.main()
+            assert rc == 0, rc
+            assert len(engine_calls) == 1, engine_calls
+            mp3, target, api_id, api_hash, session = engine_calls[0]
+            assert (target, api_id, api_hash, session) == \
+                (998877, 12345, "abcdef", "session-string"), engine_calls
+            raw = (tmp / "status" / "call-log.jsonl").read_text(
+                encoding="utf-8")
+            assert '"transport": "own-ring"' in raw and '"ok": true' in raw
+            assert "akshara-fake" not in raw and "session-string" not in raw, \
+                "neither the audio nor the session may ever be logged"
+
+            # 2) an unanswered ring -> exit 1 (red run -> Agent O -> retry)
+            #    (forced: the step-1 success opened the 36h window)
+            orng._ring_engine = lambda m, t, i, h, s: \
+                {"ok": False, "detail": "own ring not answered (nobody picked up)"}
+            with patch.dict("os.environ", {"CALL_FORCE": "1"}):
+                assert orng.main() == 1
+            raw = (tmp / "status" / "call-log.jsonl").read_text(
+                encoding="utf-8")
+            assert '"ok": false' in raw and "not answered" in raw
+
+            # 3) the 36h window now blocks a re-ring... and satisfies the
+            #    SHARED call window (CallMeBot demotes to backup)
+            engine_calls.clear()
+            orng._ring_engine = fake_engine
+            assert orng.main() == 0
+            assert engine_calls == [], "a fresh ring must be blocked by the window"
+            assert wc._last_call_age_hours() is not None \
+                and wc._last_call_age_hours() < wc.SKIP_WINDOW_HOURS, \
+                "an own-ring success must count as a placed call"
+            assert wc._last_note_age_hours() is None, \
+                "an own-ring success must NOT count as a voice note"
+
+            # 4) CALL_FORCE bypasses the window (manual test calls)
+            with patch.dict("os.environ", {"CALL_FORCE": "1"}):
+                engine_calls.clear()
+                assert orng.main() == 0
+                assert len(engine_calls) == 1, \
+                    "a forced run must bypass the 36h window"
+
+            # 5) dry run: composes, sends nothing, logs nothing extra
+            with patch.dict("os.environ", {"CALL_DRY_RUN": "1"}):
+                engine_calls.clear()
+                assert orng.main() == 0
+                assert engine_calls == [], "a dry run must not place the ring"
+        finally:
+            orng._ring_engine = orig_engine
+            orng._tts_engine = orig_tts
+    print("own ring: injectable engine + credential guard + 36h shared "
+          "window + CallMeBot backup semantics OK")
+
+
 def main() -> int:
     gates_tmp = Path(tempfile.mkdtemp(prefix="pipeline-gates-"))
     test_quality_gates(gates_tmp)
@@ -713,6 +898,12 @@ def main() -> int:
     call_tmp = Path(tempfile.mkdtemp(prefix="pipeline-call-"))
     test_weekly_call(call_tmp)
     shutil.rmtree(call_tmp, ignore_errors=True)
+    note_tmp = Path(tempfile.mkdtemp(prefix="pipeline-note-"))
+    test_voice_note(note_tmp)
+    shutil.rmtree(note_tmp, ignore_errors=True)
+    ring_tmp = Path(tempfile.mkdtemp(prefix="pipeline-ring-"))
+    test_own_ring(ring_tmp)
+    shutil.rmtree(ring_tmp, ignore_errors=True)
     tmp = Path(tempfile.mkdtemp(prefix="pipeline-e2e-"))
     print(f"workspace: {tmp}")
     with patch.dict("os.environ", {"PIPELINE_DATA_DIR": str(tmp),
