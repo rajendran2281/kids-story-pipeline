@@ -6,3 +6,4 @@
 data/status/incidents.jsonl merge=union
 data/status/rerun-log.jsonl merge=union
 data/status/call-log.jsonl merge=union
+data/status/orchestrator-log.jsonl merge=union
