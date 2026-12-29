@@ -6,7 +6,7 @@ Usage:
     python run_agent.py judge                                    Saturday: select the best story
     python run_agent.py produce                                  Sunday: build the KDP eBook
     python run_agent.py bundle                                  1st of month: monthly anthology
-    python run_agent.py postmortem      after a refused week: root cause + writer focus
+    python run_agent.py postmortem      Agent O weekly meeting: review (winner) or post-mortem (refused)
     python run_agent.py auto                                     pick the right agent for today
     python run_agent.py test                                     offline dry-run (no API, no model)
     python run_agent.py export [DIR]                            backup: decrypt stories to plaintext
@@ -108,19 +108,28 @@ def cmd_review(cfg: dict, date: dt.date) -> int:
 
 
 def cmd_postmortem(cfg: dict, date: dt.date) -> int:
-    """Agent O's root-cause meeting after a refused week: analyze the scores,
-    write the post-mortem, update the writer's FOCUS.md for the coming week."""
+    """Agent O's weekly meeting: on a refused week the root-cause
+    post-mortem; on a winning week the ops review (incidents, retries,
+    call outcomes). Either way the writer's FOCUS.md is refreshed."""
     llm = LLM(cfg)
     if not llm.healthy():
         print("Ollama is not reachable - start it first.")
         return 2
-    result = postmortem.run_postmortem(llm)
+    result = postmortem.run(llm)
     if result.get("skipped"):
         print(result["skipped"])
         return 0
     if result.get("error"):
         print(result["error"])
         return 1
+    if result.get("mode") == "review":
+        print(f"weekly review for week {result['week']}: best "
+              f"{result['best']}/100, {result['incidents']} incident(s)")
+        print(f"writer focus updated ({result['rules']} rules) "
+              f"-> {result['focus']}")
+        for a in result.get("actions", []):
+            print(f"recommended action: {a}")
+        return 0
     print(f"post-mortem for week {result['week']}: best {result['best']}/100 "
           f"vs bar {result['gate']}/100")
     print(f"writer focus updated ({result['rules']} rules) -> {result['focus']}")
