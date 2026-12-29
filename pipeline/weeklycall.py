@@ -23,12 +23,18 @@ Web-safety rules (public repo, KDP):
     it IS inspected in memory though: CallMeBot answers HTTP 200 even
     when it skips the call (FLOOD / not authorized), and a skipped call
     must be logged as failed so the Monday backstop retries it.
+  - "Line is busy (call queued)" is ALSO a no-guarantee answer (the call
+    is only queued, it may never ring): v1.40 treats it as failed too,
+    retries in-run (free tier allows 1 call / 65s) and stores the
+    title-free outcome detail in the call log so silent no-ring cases
+    can be diagnosed later.
 """
 import datetime as _dt
 import json
 import os
 import re
 import sys
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -196,7 +202,13 @@ def _classify_body(body: str) -> str | None:
     low = body.lower()
     if "flood" in low:
         return ("call skipped by CallMeBot (capacity/flood) "
-                "- the backstop run will retry")
+                "- this run retries, the backstop covers the rest")
+    if "call queued" in low:
+        return ("call queued by CallMeBot (line busy) - it may never "
+                "ring; this run retries, the backstop covers the rest")
+    if "call was skipped" in low:
+        return ("call skipped by CallMeBot - this run retries, "
+                "the backstop covers the rest")
     if "not authorized" in low or "is not received" in low:
         return ("call rejected (user not authorized - open "
                 "@CallMeBot_API in Telegram once and allow it)")
@@ -245,15 +257,48 @@ def send_call(script: str, transport: str = "telegram", user: str = "",
     return results
 
 
+def send_call_retrying(script: str, transport: str = "telegram",
+                       user: str = "", phone: str = "", apikey: str = "",
+                       voice: str = VOICE_DEFAULT, attempts: int = 3,
+                       wait_s: int = 70, sleeper=None) -> list[dict]:
+    """send_call plus free-tier patience (v1.40). When CallMeBot is at
+    capacity (FLOOD), queues the call (line busy) or skips it, wait and
+    try again - up to `attempts` total tries, `wait_s` apart (the free
+    tier allows 1 call per 65 seconds). Only transient outcomes retry;
+    authorization or credential failures return immediately. Returns the
+    LAST attempt's results."""
+    if sleeper is None:
+        sleeper = time.sleep
+    results = send_call(script, transport=transport, user=user,
+                       phone=phone, apikey=apikey, voice=voice)
+    for i in range(1, attempts):
+        if any(r["ok"] for r in results):
+            break
+        transient = any(("flood" in r["detail"].lower())
+                        or ("queued" in r["detail"].lower())
+                        or ("skipped by callmebot" in r["detail"].lower())
+                        for r in results)
+        if not transient:
+            break
+        print(f"CallMeBot busy (attempt {i} of {attempts}) - "
+              f"retrying in {wait_s}s")
+        sleeper(wait_s)
+        results = send_call(script, transport=transport, user=user,
+                           phone=phone, apikey=apikey, voice=voice)
+    return results
+
+
 def log_call(st: dict, ok: bool, chars: int,
-             transport: str = "telegram") -> Path:
-    """Append the title-free call record (week, outcome, counts only)."""
+             transport: str = "telegram", detail: str = "") -> Path:
+    """Append the title-free call record (week, outcome, counts only).
+    `detail` is the short title-free classification of what CallMeBot
+    actually answered, so a silent no-ring case can be diagnosed later."""
     path = _call_log()
     path.parent.mkdir(parents=True, exist_ok=True)
     rec = {"ts": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
            "week": st.get("week"), "outcome": st.get("outcome"),
            "ok": bool(ok), "chars": int(chars), "verdict": st.get("verdict"),
-           "transport": transport}
+           "transport": transport, "detail": detail}
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec) + "\n")
     return path
@@ -324,13 +369,15 @@ def main() -> int:
             print(f"a call already went out {age:.1f}h ago - skipping")
             return 0
 
-    results = send_call(script, transport=transport, user=user, phone=phone,
-                        apikey=apikey, voice=voice)
+    results = send_call_retrying(script, transport=transport, user=user,
+                                 phone=phone, apikey=apikey, voice=voice)
     for r in results:
         print(f"[{r['transport']}] {r['detail']}")  # outcome only, never the script
     ok = any(r["ok"] for r in results)
+    detail = next((r["detail"] for r in results if r["ok"]),
+                  results[0]["detail"] if results else "")
     transport_str = "+".join(r["transport"] for r in results if r["ok"]) or transport
-    path = log_call(st, ok, len(script), transport=transport_str)
+    path = log_call(st, ok, len(script), transport=transport_str, detail=detail)
     print(f"call log: {path.name}")
     return 0 if ok else 1
 
