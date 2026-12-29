@@ -3,3 +3,5 @@
 {"ts": "2026-12-29T02:57:47+00:00", "week": null, "outcome": "no-card", "ok": true, "chars": 143, "verdict": null, "transport": "telegram"}
 {"ts": "2026-12-29T08:34:56+00:00", "week": null, "outcome": "no-card", "ok": true, "chars": 143, "verdict": null, "transport": "telegram", "detail": "call accepted (call placed)"}
 {"ts": "2026-12-29T08:34:56+00:00", "week": null, "outcome": "no-card", "ok": false, "chars": 143, "verdict": null, "transport": "voice-note", "detail": "voice note failed (ValueError)"}
+{"ts": "2026-12-29T08:47:47+00:00", "week": null, "outcome": "no-card", "ok": true, "chars": 143, "verdict": null, "transport": "telegram", "detail": "call accepted (call placed)"}
+{"ts": "2026-12-29T08:47:54+00:00", "week": null, "outcome": "no-card", "ok": true, "chars": 143, "verdict": null, "transport": "voice-note", "detail": "voice note delivered by the Telegram bot"}
