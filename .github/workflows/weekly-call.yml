@@ -28,6 +28,11 @@ name: Sunday Status Call
 # treats a skipped call as FAILED: this run turns red, Agent O logs the
 # incident, and the Monday 07:30 IST backstop retries (the 36h window
 # only blocks a retry after a SUCCESSFUL call).
+# Queue-detection + in-run retries (v1.40): "Line is busy (call
+# queued)" also means NO guaranteed ring - it is treated as failed too,
+# and the run itself retries up to 3 tries, 70s apart (free tier:
+# 1 call / 65s) when the answer is FLOOD / queued / skipped. The
+# title-free outcome detail is stored in data/status/call-log.jsonl.
 # Without the secrets the workflow skips politely in ~1 minute - the
 # factory keeps running.
 on:
