@@ -11,10 +11,16 @@ diagnosis, and writes:
 
 This is the learning loop that makes a refused week improve the next one.
 """
+import datetime as _dt
+import json
 import logging
+import os
 import re
+from pathlib import Path
 
 from . import prompts, quality
+from . import status as status_mod
+from .status import today_ist
 
 log = logging.getLogger("postmortem")
 
@@ -87,3 +93,147 @@ def run_postmortem(llm) -> dict:
     return {"week": week, "best": best, "gate": card.get("gate", 0),
             "focus": str(quality.focus_path()), "rules": n_rules,
             "file": str(path)}
+
+
+def _status_dir() -> Path:
+    """Status dir resolved at CALL time (tests swap PIPELINE_DATA_DIR)."""
+    return Path(os.environ.get("PIPELINE_DATA_DIR",
+                               str(status_mod.DATA_DIR))) / "status"
+
+
+def _ops_summary(days: int = 7) -> tuple[str, int]:
+    """Title-free operational record of the past week: incidents, retry
+    reruns and status-call outcomes. Returns (text block, incident count).
+    Robust by design: a missing or unreadable log is never fatal."""
+    cutoff = today_ist() - _dt.timedelta(days=days)
+    lines: list[str] = []
+    incidents = 0
+
+    def _recent(path):
+        try:
+            if not path.exists():
+                return []
+            out = []
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    rec = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                ts = str(rec.get("date_ist") or rec.get("ts", ""))[:10]
+                if ts and ts >= cutoff.isoformat():
+                    out.append(rec)
+            return out
+        except OSError:
+            return []
+
+    for rec in _recent(_status_dir() / status_mod.INCIDENTS_FILE):
+        incidents += 1
+        lines.append(f"- incident ({rec.get('agent', '?')} in "
+                     f"{rec.get('workflow', '?')}): "
+                     f"{str(rec.get('reason', ''))[:160]}")
+    reruns = _recent(_status_dir() / status_mod.RERUN_LOG_FILE)
+    if reruns:
+        lines.append(f"- {len(reruns)} failed run(s) re-tried this week")
+    calls = _recent(_status_dir() / "call-log.jsonl")
+    for rec in calls:
+        ok = "delivered" if rec.get("ok") else "failed"
+        lines.append(f"- status call {ok}"
+                     + (f" ({str(rec.get('detail', ''))[:80]})"
+                        if not rec.get("ok") and rec.get("detail") else ""))
+    if not lines:
+        lines.append("- none: a clean operational week")
+    return "\n".join(lines), incidents
+
+
+def _cap_rules(rules: list, cap: int = 6) -> list:
+    """Keep the focus list small: max `cap` short imperative rules."""
+    out, seen = [], set()
+    for r in rules:
+        r = _scrub(str(r)).lstrip("-* ").strip()
+        if not r or len(r) < 8 or r.lower() in seen:
+            continue
+        seen.add(r.lower())
+        out.append(f"- {r}")
+        if len(out) >= cap:
+            break
+    return out
+
+
+def run_weekly_review(llm) -> dict:
+    """Agent O's weekly ops review for a WINNING week (v1.41): discuss the
+    incidents, retries and call outcomes of the week, read the craft trend,
+    curate the writer's FOCUS rules, and record recommended actions for
+    the human owner. Writes review-<week>.md (committed, title-free) and
+    appends a summary to data/status/orchestrator-log.jsonl."""
+    card = quality.latest_scorecard()
+    if not card:
+        return {"skipped": "no weekly scorecard yet - nothing to review"}
+    week = card.get("week", "?")
+    if quality.review_path(week).exists():
+        return {"skipped": f"week {week} already reviewed"}
+    stories = card.get("stories", [])
+    if not card.get("winner") or not stories:
+        return {"skipped": f"week {week} has no winner - run the post-mortem"}
+    best = max(int(s["total"]) for s in stories)
+    avgs = quality.averages(card)
+    averages_block = "\n".join(f"- {k}: {v:.1f}/10"
+                              for k, v in sorted(avgs.items(),
+                                                 key=lambda x: x[1]))
+    rows_block = "\n".join(f"- story-{s['date']}: {int(s['total'])}/100"
+                           for s in stories)
+    ops, incidents = _ops_summary()
+    focus = quality.focus_text() or "- no focus rules yet"
+    log.info("weekly review for week %s: best %d/100, %d incident(s)",
+             week, best, incidents)
+    out = llm.json_chat(prompts.REVIEW_SYSTEM, prompts.REVIEW_USER.format(
+        week=week, best=best, gate=int(card.get("gate", 0)),
+        averages=averages_block, rows=rows_block, ops=ops, focus=focus))
+    review = _scrub(str(out.get("review", "")))
+    if len(review) < 60:
+        return {"error": f"weekly review output too short ({len(review)} "
+                         "chars); not saving - run again"}
+    rules = _cap_rules(list(out.get("focus_rules", [])))
+    if not rules:
+        rules = [ln for ln in focus.splitlines()
+                 if ln.lstrip().startswith(("-", "*"))][:6]
+    actions = [ _scrub(str(a)).lstrip("-* ").strip()[:200]
+                for a in out.get("actions", []) if str(a).strip()][:6]
+
+    path = quality.review_path(week)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = (f"# Weekly Review - week {week}\n\n"
+            f"Best score {best}/100, publication bar "
+            f"{int(card.get('gate', 0))}/100. {incidents} incident(s).\n\n"
+            f"{review}\n\n## Focus rules for next week\n"
+            + "\n".join(rules) + "\n")
+    if actions:
+        body += ("\n## Recommended actions for the owner\n"
+                 + "\n".join(f"- {a}" for a in actions) + "\n")
+    path.write_text(body, encoding="utf-8")
+    if rules:
+        quality.save_focus("\n".join(rules))
+        log.info("writer FOCUS.md updated (%d rules)", len(rules))
+    rec = {"ts": _dt.datetime.now(_dt.timezone.utc).isoformat(
+                timespec="seconds"),
+           "week": week, "mode": "review", "incidents": incidents,
+           "focus_rules": len(rules), "actions": len(actions)}
+    log_path = _status_dir() / "orchestrator-log.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    return {"week": week, "mode": "review", "best": best,
+            "incidents": incidents,
+            "focus": str(quality.focus_path()), "rules": len(rules),
+            "actions": actions, "file": str(path)}
+
+
+def run(llm) -> dict:
+    """Agent O's weekly meeting, whichever shape the week took: a refused
+    week gets the root-cause post-mortem, a winning week gets the ops
+    review. Either way the writer's FOCUS.md is refreshed."""
+    card = quality.latest_scorecard()
+    if not card:
+        return {"skipped": "no weekly scorecard yet - nothing to review"}
+    if card.get("winner"):
+        return run_weekly_review(llm)
+    return run_postmortem(llm)
