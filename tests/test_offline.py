@@ -384,6 +384,129 @@ def test_quality_loop(tmp: Path) -> None:
               "writer focus -> meeting report OK")
 
 
+def test_weekly_review(tmp: Path) -> None:
+    """v1.41 Agent O orchestrator: a WINNING week still gets a meeting -
+    the ops review discusses the week's incidents, retries and call
+    outcomes, curates the writer's FOCUS rules, records recommended
+    actions for the owner, and appends a title-free summary to
+    orchestrator-log.jsonl. Dispatch: winner -> review, refused ->
+    post-mortem. No network."""
+    from pipeline import postmortem as pm_mod
+    from pipeline import quality as quality_mod
+    from pipeline.status import today_ist
+
+    class Reviewer(FakeLLM):
+        def chat(self, system, user, temperature=None, json_mode=False):
+            if "chose a winner" in user:            # the v1.41 ops review
+                self.user_prompts.append(user)
+                return json.dumps({
+                    "review": "One writer revision timed out and was "
+                              "retried automatically; the week still "
+                              "produced five publishable stories and the "
+                              "call queue issue is a free-tier capacity "
+                              "problem, already auto-retried. Dialogue "
+                              "stayed the strongest criterion; keep the "
+                              "sensory-detail push. Meeting closed: a "
+                              "solid week, ship the book.",
+                    "focus_rules": [
+                        "Keep dialogue rhythm varied; short lines carry emotion.",
+                        "Give every scene one concrete sensory detail.",
+                        "Open chapters mid-action, never with weather.",
+                        "End each chapter on a question or a turn."],
+                    "actions": [
+                        "raise the daily-writer timeout only if the retry "
+                        "log shows more timeouts next week"]})
+            if "root-cause meeting" in system:     # the v1.33 post-mortem
+                return ("## Root cause\nAll criteria stayed flat.\n\n"
+                        "## Focus rules for next week\n"
+                        "- Vary dialogue rhythm.\n")
+            return super().chat(system, user, temperature, json_mode)
+
+    with patch.dict("os.environ", {"PIPELINE_DATA_DIR": str(tmp),
+                                   "IMAGES_ENABLED": "false",
+                                   "STORY_KEY": "unit-test-key"}):
+        cfg = config_mod.load_config()
+        config_mod.ensure_dirs(cfg)
+        llm = Reviewer(cfg)
+
+        # 1) a winning week's scorecard (numbers + story IDs only)
+        (tmp / "quality").mkdir(exist_ok=True)
+        (tmp / "quality" / "week-2026-W53.json").write_text(json.dumps({
+            "week": "2026-W53", "winner": "story-2027-01-01", "gate": 72,
+            "scored": 5, "quarantined": 0,
+            "stories": [{"date": "2027-01-01", "total": 84, "scores": {}},
+                        {"date": "2026-12-29", "total": 77, "scores": {}}]}),
+            encoding="utf-8")
+
+        # 2) the week's operational record: one incident, one failed call
+        today = today_ist()
+        status_dir = tmp / "status"
+        status_dir.mkdir(exist_ok=True)
+        (status_dir / "incidents.jsonl").write_text(json.dumps({
+            "ts": "2027-01-01T10:00:00+00:00",
+            "date_ist": today.isoformat(),
+            "agent": "W", "workflow": "Daily Writer",
+            "reason": "editor revision call timed out after 3600s",
+            "run_url": ""}) + "\n", encoding="utf-8")
+        (status_dir / "call-log.jsonl").write_text(json.dumps({
+            "ts": "2027-01-01T20:00:00+00:00", "week": None,
+            "date_ist": today.isoformat(), "outcome": "no-card",
+            "ok": False, "chars": 143, "verdict": None,
+            "transport": "telegram",
+            "detail": "call queued by CallMeBot (line busy)"}) + "\n",
+            encoding="utf-8")
+
+        # 3) dispatch: winner week -> the ops review, not the post-mortem
+        res = pm_mod.run(llm)
+        assert res.get("mode") == "review" and res["week"] == "2026-W53", res
+        assert res["incidents"] == 1 and res["best"] == 84, res
+        assert res["actions"], "the owner must get recommended actions"
+
+        # the meeting saw the incident and the failed call
+        review_prompt = next(p for p in llm.user_prompts if "chose a winner" in p)
+        assert "timed out after 3600s" in review_prompt, \
+            "the incident reason must reach Agent O"
+        assert "queued by CallMeBot" in review_prompt, \
+            "the failed call outcome must reach Agent O"
+        assert "EDITORIAL FOCUS" not in review_prompt  # focus block, not writer prompt
+
+        # 4) the review file: committed, title-free, with focus + actions
+        rev_md = (tmp / "quality" / "review-2026-W53.md").read_text(
+            encoding="utf-8")
+        assert "Weekly Review" in rev_md and "1 incident(s)" in rev_md, rev_md
+        assert "Focus rules for next week" in rev_md, rev_md
+        assert "Recommended actions for the owner" in rev_md, rev_md
+        assert "title" not in rev_md.lower(), "the review must stay title-free"
+
+        # 5) FOCUS.md refreshed (max 6 rules) + orchestrator log appended
+        focus = quality_mod.focus_text()
+        assert "sensory detail" in focus, focus
+        assert len([ln for ln in focus.splitlines()
+                    if ln.startswith("- ")]) <= 6, focus
+        olog = (status_dir / "orchestrator-log.jsonl").read_text(
+            encoding="utf-8")
+        rec = json.loads(olog.strip().splitlines()[-1])
+        assert rec["week"] == "2026-W53" and rec["mode"] == "review", rec
+        assert rec["incidents"] == 1 and rec["focus_rules"] == 4, rec
+        assert "title" not in olog.lower(), "the orchestrator log stays title-free"
+
+        # 6) idempotent per week
+        res2 = pm_mod.run(llm)
+        assert res2.get("skipped") and "already reviewed" in res2["skipped"], res2
+
+        # 7) dispatch back: a refused week still gets the post-mortem
+        (tmp / "quality" / "week-2026-W54.json").write_text(json.dumps({
+            "week": "2026-W54", "winner": None, "gate": 72,
+            "scored": 2, "quarantined": 0,
+            "stories": [{"date": "2027-01-05", "total": 61, "scores": {}}]}),
+            encoding="utf-8")
+        res3 = pm_mod.run(llm)
+        assert res3.get("week") == "2026-W54" and "mode" not in res3, res3
+        assert (tmp / "quality" / "postmortem-2026-W54.md").exists()
+        print("orchestrator: winning week -> ops review (incidents + call "
+              "outcomes discussed, focus curated, actions recorded) OK")
+
+
 def test_weekly_call(tmp: Path) -> None:
     """v1.37 Sunday call: scorecard + book + verdict -> a compact Tamil
     briefing (<=250 chars, free Telegram call cap) -> the CallMeBot
@@ -443,7 +566,8 @@ def test_weekly_call(tmp: Path) -> None:
         #    (CallMeBot answers HTTP 200 even when it SKIPS the call)
         OK_BODY = ("Checking Authorization for @boss... Autorization OK "
                    "User: @boss Text to speech: <echo> Starting Telegram "
-                   "Audio Call. Script started! End.")
+                   "Audio Call. Checking if line is busy... "
+                   "Script started! End.")
         FLOOD_BODY = ("Checking Authorization for @boss... Autorization OK "
                       "Starting Telegram Audio Call. Error: FLOOD - Too "
                       "many users making calls at this time. "
@@ -451,8 +575,17 @@ def test_weekly_call(tmp: Path) -> None:
         UNAUTH_BODY = ("Checking Authorization for @boss... Using bot: "
                        "@CallMeBot_API Authorization for user @boss is "
                        "not received. Warning! User not authorized.")
+        # v1.40: a queued call may NEVER ring - it must not be reported
+        # as success just because the body carries no FLOOD marker
+        QUEUED_BODY = ("Checking Authorization for @boss... Autorization OK "
+                       "Starting Telegram Audio Call. Checking if line is "
+                       "busy... Line is busy (call queued).")
+        SKIPPED_BODY = ("Checking Authorization for @boss... Autorization OK "
+                        "Starting Telegram Audio Call. "
+                        "This call was skipped.")
         seen = []
-        bodies = [OK_BODY, OK_BODY, FLOOD_BODY, UNAUTH_BODY]
+        bodies = [OK_BODY, OK_BODY, FLOOD_BODY, UNAUTH_BODY,
+                  QUEUED_BODY, SKIPPED_BODY]
         def fake_get(url, timeout=30):
             seen.append(url)
             return 200, bodies.pop(0)
@@ -473,6 +606,12 @@ def test_weekly_call(tmp: Path) -> None:
             # an unauthorized user must be reported as FAILED too
             rs += wc.send_call(script, transport="telegram", user="@boss",
                               voice="ta-IN-Standard-A")
+            # v1.40: a queued call (line busy) is NOT a placed call...
+            rs += wc.send_call(script, transport="telegram", user="@boss",
+                              voice="ta-IN-Standard-A")
+            # ...and neither is a generic "call was skipped" answer
+            rs += wc.send_call(script, transport="telegram", user="@boss",
+                              voice="ta-IN-Standard-A")
             rs += wc.send_call(script)   # no creds -> graceful skip
         finally:
             wc._http_get = orig_get
@@ -480,6 +619,8 @@ def test_weekly_call(tmp: Path) -> None:
         assert rs[1]["ok"] and "call placed" in rs[1]["detail"], rs[1]
         assert not rs[2]["ok"] and "flood" in rs[2]["detail"].lower(), rs[2]
         assert not rs[3]["ok"] and "not authorized" in rs[3]["detail"], rs[3]
+        assert not rs[4]["ok"] and "queued" in rs[4]["detail"].lower(), rs[4]
+        assert not rs[5]["ok"] and "skipped" in rs[5]["detail"].lower(), rs[5]
         assert rs[-1]["ok"] is False, "no-credentials must not raise"
         assert seen[0].startswith(wc.TELEGRAM_ENDPOINT), seen
         assert urllib.parse.quote_plus(script) in seen[0], "script not sent"
@@ -489,12 +630,41 @@ def test_weekly_call(tmp: Path) -> None:
         assert seen[1].startswith(wc.CALL_ENDPOINT) \
             and "%2B919999999999" in seen[1] and "apikey=key123" in seen[1], seen
 
+        # 3b) v1.40 in-run retries: FLOOD then queued then placed ->
+        #     two 70s waits, three hits, final result OK
+        waits = []
+        bodies[:] = [FLOOD_BODY, QUEUED_BODY, OK_BODY]
+        seen2 = len(seen)
+        wc._http_get = fake_get
+        try:
+            rr = wc.send_call_retrying(script, transport="telegram",
+                                       user="@boss", attempts=3, wait_s=5,
+                                       sleeper=waits.append)
+            assert rr[0]["ok"] and "call placed" in rr[0]["detail"], rr
+            assert waits == [5, 5], "a busy answer must be retried"
+            assert len(seen) - seen2 == 3, "three attempts must be made"
+            # an authorization failure is NOT transient -> no retry
+            bodies[:] = [UNAUTH_BODY]
+            seen2 = len(seen)
+            waits.clear()
+            rr = wc.send_call_retrying(script, transport="telegram",
+                                       user="@boss", attempts=3, wait_s=5,
+                                       sleeper=waits.append)
+            assert not rr[0]["ok"] and "not authorized" in rr[0]["detail"], rr
+            assert waits == [] and len(seen) - seen2 == 1, \
+                "non-transient failures must not be retried"
+        finally:
+            wc._http_get = orig_get
+
         # 4) the call log is TITLE-FREE and the 36h window blocks a re-call
-        wc.log_call(st, True, len(script), transport="telegram+gsm")
+        wc.log_call(st, True, len(script), transport="telegram+gsm",
+                    detail="call accepted (call placed)")
         raw = (tmp / "status" / "call-log.jsonl").read_text(encoding="utf-8")
         assert "Robot Friend" not in raw, "the call log must stay title-free"
         assert '"outcome": "winner-book"' in raw
         assert '"transport": "telegram+gsm"' in raw
+        assert '"detail": "call accepted (call placed)"' in raw, \
+            "the title-free CallMeBot outcome must be diagnosable later"
         assert wc._last_call_age_hours() is not None
         assert wc._last_call_age_hours() < wc.SKIP_WINDOW_HOURS
         wc.log_call(st, False, len(script))
@@ -537,6 +707,9 @@ def main() -> int:
     quality_tmp = Path(tempfile.mkdtemp(prefix="pipeline-quality-"))
     test_quality_loop(quality_tmp)
     shutil.rmtree(quality_tmp, ignore_errors=True)
+    review_tmp = Path(tempfile.mkdtemp(prefix="pipeline-review-"))
+    test_weekly_review(review_tmp)
+    shutil.rmtree(review_tmp, ignore_errors=True)
     call_tmp = Path(tempfile.mkdtemp(prefix="pipeline-call-"))
     test_weekly_call(call_tmp)
     shutil.rmtree(call_tmp, ignore_errors=True)
