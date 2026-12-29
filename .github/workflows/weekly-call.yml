@@ -42,6 +42,10 @@ name: Sunday Status Call
 # and the run itself retries up to 3 tries, 70s apart (free tier:
 # 1 call / 65s) when the answer is FLOOD / queued / skipped. The
 # title-free outcome detail is stored in data/status/call-log.jsonl.
+# TTS resilience (v1.44): edge-tts gets a retry and, if it still
+# fails, a free gTTS Tamil fallback renders the voice note - delivery
+# stays guaranteed even when Microsoft's TTS endpoint misbehaves on
+# the runner.
 # Free-call odds multiplied (v1.42): extra Sunday-evening cron slots
 # (20:00 / 20:33 / 21:06 / 21:39 / 22:12 IST) give the free tier up to
 # 15 chances across the evening (public repo = free Actions minutes).
@@ -138,9 +142,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install pipeline (core + Edge TTS for the voice note)
+      - name: Install pipeline (core + Edge TTS + gTTS fallback)
         if: steps.guard.outputs.skip != 'true'
-        run: pip install -r requirements-min.txt edge-tts
+        run: pip install -r requirements-min.txt edge-tts gTTS
 
       - name: Place the OWN Telegram ring (Akshara calls directly, no queue)
         id: ownring
