@@ -21,6 +21,14 @@ its OWN 36-hour success window: a delivered voice note never blocks the
 ringing call and vice versa. A failed needed channel turns the run red
 so Agent O logs the incident and the next cron slot retries.
 
+v1.44 hardens the voice note against TTS breakage: edge-tts (the
+neural voice) gets a second try, and if it still fails the free Google
+Translate Tamil voice (gTTS) renders the note instead - delivery stays
+guaranteed even when Microsoft's TTS endpoint misbehaves on the runner
+(observed live: a bare ValueError from edge-tts mid-stream). Failure
+details are logged short and title-free so future breakage is
+diagnosable without another blind "(ValueError)".
+
 Deliberately deterministic: no LLM, no Ollama. Network calls: the one
 to CallMeBot and the voice-note path (Edge TTS + Telegram Bot API).
 Reads only existing records (scorecard numbers, book package, review
@@ -321,22 +329,50 @@ def send_call_retrying(script: str, transport: str = "telegram",
     return results
 
 
-def _tts_mp3(text: str, voice: str, out_path: Path, tts_fn=None) -> Path:
+def _tts_mp3(text: str, voice: str, out_path: Path, tts_fn=None,
+             gtts_fn=None, attempts: int = 2) -> Path:
     """Render the briefing to an MP3 file. Default engine: edge-tts -
     Microsoft Edge's online neural text-to-speech: free, no API key,
     natural Tamil voices. The spoken text may contain the title; it
     travels to the TTS endpoint exactly like it travels to CallMeBot
     today, and it is never printed or logged. tts_fn lets the offline
-    tests inject a fake synthesizer."""
+    tests inject a fake synthesizer.
+
+    v1.44 resilience: edge-tts streams over a websocket and a malformed
+    service frame can crash it mid-stream (observed live on the Actions
+    runner as a bare ValueError). edge-tts therefore gets up to
+    `attempts` tries, and if it still fails the FREE Google Translate
+    Tamil voice (gTTS) renders the briefing instead - the voice note
+    stays guaranteed. gtts_fn lets the offline tests inject a fake
+    fallback synthesizer."""
     if tts_fn is not None:                       # offline tests inject here
         tts_fn(text, voice, out_path)
         return out_path
     import asyncio
     import edge_tts                               # installed on the runner
-    async def _run():
-        await edge_tts.Communicate(text, voice).save(str(out_path))
-    asyncio.run(_run())
-    return out_path
+    last_exc: Exception = RuntimeError("TTS produced no audio")
+    for _ in range(max(1, attempts)):
+        try:
+            async def _run():
+                await edge_tts.Communicate(text, voice).save(str(out_path))
+            asyncio.run(_run())
+            if out_path.exists() and out_path.stat().st_size > 0:
+                return out_path
+            last_exc = RuntimeError("TTS produced no audio")
+        except Exception as exc:                  # noqa: BLE001
+            last_exc = exc
+    # edge-tts failed every attempt -> free Google Translate TTS fallback
+    try:
+        if gtts_fn is not None:                   # offline tests inject here
+            gtts_fn(text, out_path)
+        else:
+            import gtts                           # installed on the runner
+            gtts.gTTS(text=text, lang="ta").save(str(out_path))
+        if out_path.exists() and out_path.stat().st_size > 0:
+            return out_path
+    except Exception:                             # noqa: BLE001
+        pass                                      # the edge-tts error wins
+    raise last_exc
 
 
 def send_voice_note(script: str, token: str = "", chat_id: str = "",
@@ -383,8 +419,14 @@ def send_voice_note(script: str, token: str = "", chat_id: str = "",
         reason = str(payload.get("description", f"HTTP {code}"))[:120]
         return {"ok": False, "detail": f"voice note rejected ({reason})"}
     except Exception as exc:  # noqa: BLE001 - report any transport error
+        # OSError (urllib) messages can echo the token URL - type only.
+        # TTS/Bot-API parsing errors (ValueError family) carry a short,
+        # safe, title-free reason, so it is logged for diagnosis (v1.44).
+        extra = ""
+        if not isinstance(exc, OSError):
+            extra = ": " + " ".join(str(exc).split())[:80]
         return {"ok": False,
-                "detail": f"voice note failed ({type(exc).__name__})"}
+                "detail": f"voice note failed ({type(exc).__name__}{extra})"}
     finally:
         audio.unlink(missing_ok=True)
 
