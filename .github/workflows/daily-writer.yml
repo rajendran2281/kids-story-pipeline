@@ -25,7 +25,7 @@ concurrency:
 jobs:
   write:
     runs-on: ubuntu-latest
-    timeout-minutes: 350   # headroom for slow CPU runs of larger models (qwen2.5:14b):
+    timeout-minutes: 30   # headroom for slow CPU runs of larger models (qwen2.5:14b):
                            # worst case = outline + 6 chapters + critique + one full-story
                            # revision cycle (60-min calls, retryable)
     steps:
